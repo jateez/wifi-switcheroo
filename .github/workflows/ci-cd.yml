@@ -1,0 +1,125 @@
+# feature/* -> pull request into release: checks
+# release   -> checks, build, pre-release (v1.2.3-rc.N)
+# main      -> checks, build, stable release (v1.2.3)
+name: CI/CD
+
+on:
+  pull_request:
+    branches: [release, main]
+  push:
+    branches: [release, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  source-branch:
+    name: Only release goes into main
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the source branch
+        env:
+          SOURCE: ${{ github.head_ref }}
+        run: |
+          if [ "$SOURCE" != "release" ]; then
+            echo "::error::Open this pull request against release. Only release is merged into main."
+            exit 1
+          fi
+
+  check:
+    name: Format, lint and test
+    # A pull request from release to main was already checked on release.
+    if: github.event_name == 'push' || github.base_ref == 'release'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --locked
+
+  build:
+    name: Build
+    if: github.event_name == 'push'
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Read the version
+        id: version
+        run: |
+          $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -eq 'wifi-switcheroo').version
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Build
+        env:
+          # Runs on computers without the Visual C++ runtime installed.
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked -p wifi-switcheroo
+      - name: Package
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/wifi-switcheroo.exe dist/
+          $hash = (Get-FileHash dist/wifi-switcheroo.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  wifi-switcheroo.exe" | Out-File dist/wifi-switcheroo.exe.sha256 -Encoding ascii
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wifi-switcheroo
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wifi-switcheroo
+          path: dist
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          if [ "$GITHUB_REF_NAME" = "main" ]; then
+            tag="v$VERSION"
+            kind=(--latest)
+          else
+            tag="v$VERSION-rc.$GITHUB_RUN_NUMBER"
+            kind=(--prerelease)
+          fi
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "::warning::$tag already exists, so nothing was published. Raise the version in Cargo.toml to publish a new one."
+            exit 0
+          fi
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "$tag" --generate-notes "${kind[@]}"

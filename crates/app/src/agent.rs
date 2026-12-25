@@ -1,0 +1,217 @@
+//! The background program: connects OS events to the switching engine.
+
+use std::cell::RefCell;
+use std::error::Error;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use switcheroo_core::{Config, Engine, Event, Network, Reason};
+use switcheroo_platform::shell::{self, Handler, Input, MenuItem, Shell};
+use switcheroo_platform::wifi::Wifi;
+use switcheroo_platform::{WifiError, system};
+
+const NAME: &str = "Wi-Fi Switcheroo";
+
+const CMD_PAUSE: u16 = 1;
+const CMD_PERIODIC: u16 = 2;
+const CMD_AUTOSTART: u16 = 3;
+const CMD_SETTINGS: u16 = 4;
+const CMD_QUIT: u16 = 5;
+
+macro_rules! log {
+    ($($arg:tt)*) => { if cfg!(debug_assertions) { eprintln!($($arg)*) } };
+}
+
+pub fn run() -> Result<(), Box<dyn Error>> {
+    shell::run(NAME, Agent::new)?;
+    Ok(())
+}
+
+/// Opens the Wi-Fi service when first needed, and again if it was restarted.
+struct Device {
+    wifi: RefCell<Option<Wifi>>,
+    shell: Shell,
+}
+
+impl Device {
+    fn with<T>(&self, work: impl FnOnce(&Wifi) -> Result<T, WifiError>) -> Result<T, WifiError> {
+        let mut slot = self.wifi.borrow_mut();
+        let wifi = match slot.take() {
+            Some(wifi) => wifi,
+            None => {
+                let wifi = Wifi::open()?;
+                wifi.watch(self.shell)?;
+                wifi
+            }
+        };
+        let result = work(&wifi);
+        if !matches!(result, Err(WifiError::Os(_))) {
+            *slot = Some(wifi);
+        }
+        result
+    }
+}
+
+impl Network for Device {
+    type Error = WifiError;
+
+    fn current(&self) -> Result<Option<String>, WifiError> {
+        self.with(|wifi| Ok(wifi.current()?.map(|connection| connection.profile)))
+    }
+
+    fn is_in_range(&self, network: &str) -> Result<bool, WifiError> {
+        self.with(|wifi| Ok(wifi.in_range()?.iter().any(|name| name == network)))
+    }
+
+    fn scan(&self) -> Result<(), WifiError> {
+        log!("scanning");
+        self.with(Wifi::scan)
+    }
+
+    fn connect(&self, network: &str) -> Result<(), WifiError> {
+        log!("connecting to {network}");
+        self.with(|wifi| wifi.connect(network))
+    }
+}
+
+struct Agent {
+    engine: Engine,
+    device: Device,
+    config_file: PathBuf,
+    /// Set when the last notification was about location access.
+    needs_location: bool,
+}
+
+impl Agent {
+    fn new(shell: Shell) -> Self {
+        let mut agent = Self {
+            engine: Engine::new(Config::default()),
+            device: Device { wifi: RefCell::new(None), shell },
+            config_file: system::config_file(),
+            needs_location: false,
+        };
+        agent.reload(shell);
+        // Starts listening for Wi-Fi events. If it fails now, it is tried again when needed.
+        if let Err(error) = agent.device.current() {
+            log!("wifi: {error}");
+        }
+        agent
+    }
+
+    fn reload(&mut self, shell: Shell) {
+        match Config::load(&self.config_file) {
+            Ok(config) => {
+                log!("{} rules", config.rules.len());
+                self.engine.set_config(config, Instant::now());
+            }
+            Err(error) => {
+                log!("settings: {error}");
+                shell.notify(NAME, "The settings file could not be read, so it was not applied.");
+            }
+        }
+    }
+
+    fn work(&mut self, shell: Shell) {
+        let now = Instant::now();
+        if let Some(Event::Failed { network, reason }) = self.engine.run(&self.device, now) {
+            log!("failed: {network}: {reason:?}");
+            self.needs_location = matches!(reason, Reason::Error(WifiError::LocationDenied));
+            let text = match reason {
+                Reason::OutOfRange => format!("{network} is not in range. Still trying."),
+                Reason::TimedOut => format!("Could not connect to {network}. Still trying."),
+                Reason::Error(WifiError::LocationDenied) => {
+                    "Windows only shows Wi-Fi details to apps with location access. \
+                     Click here to allow it."
+                        .to_owned()
+                }
+                Reason::Error(error) => format!("Could not switch to {network}: {error}."),
+            };
+            shell.notify(NAME, &text);
+        }
+        let wait = self.engine.next_wake().map(|at| at.saturating_duration_since(Instant::now()));
+        shell.set_timer(wait);
+    }
+
+    fn toggle_periodic_check(&mut self, shell: Shell) {
+        // Read the file again, so a broken or newer one is not overwritten.
+        let saved = Config::load(&self.config_file).and_then(|mut config| {
+            config.periodic_check = !self.engine.config().periodic_check;
+            config.save(&self.config_file)
+        });
+        match saved {
+            Ok(()) => self.reload(shell),
+            Err(error) => shell.notify(NAME, &format!("Could not save the settings: {error}")),
+        }
+    }
+
+    fn command(&mut self, id: u16, shell: Shell) {
+        match id {
+            CMD_PAUSE => {
+                let paused = !self.engine.is_paused();
+                self.engine.set_paused(paused, Instant::now());
+                let state = if paused { " (paused)" } else { "" };
+                shell.set_tooltip(&format!("{NAME}{state}"));
+            }
+            CMD_PERIODIC => self.toggle_periodic_check(shell),
+            CMD_AUTOSTART => {
+                if let Err(error) = system::set_starts_with_system(!system::starts_with_system()) {
+                    shell.notify(NAME, &format!("Could not change the startup setting: {error}"));
+                }
+            }
+            CMD_SETTINGS => open_settings(shell),
+            CMD_QUIT => shell.quit(),
+            _ => {}
+        }
+    }
+}
+
+impl Handler for Agent {
+    fn handle(&mut self, input: Input, shell: Shell) {
+        log!("{input:?}");
+        let now = Instant::now();
+        match input {
+            Input::AppChanged(app) => {
+                let app = app.map(|path| path.to_string_lossy().into_owned());
+                self.engine.app_changed(app, now);
+            }
+            Input::NetworkChanged => self.engine.network_changed(now),
+            Input::Timer => {}
+            Input::SettingsSaved => self.reload(shell),
+            Input::OpenSettings => open_settings(shell),
+            Input::NotificationClicked if self.needs_location => system::open_location_settings(),
+            Input::NotificationClicked => open_settings(shell),
+            Input::Command(id) => self.command(id, shell),
+        }
+        self.work(shell);
+    }
+
+    fn menu(&mut self) -> Vec<MenuItem> {
+        let network = match self.device.with(Wifi::current) {
+            Ok(Some(connection)) => format!("Connected to {}", connection.ssid),
+            Ok(None) => "Not connected".to_owned(),
+            Err(WifiError::LocationDenied) => "Location access is off".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        let command =
+            |id, label: &str, checked| MenuItem::Command { id, label: label.to_owned(), checked };
+        vec![
+            MenuItem::Text(network),
+            MenuItem::Separator,
+            command(CMD_PAUSE, "Pause switching", self.engine.is_paused()),
+            command(CMD_PERIODIC, "Check periodically", self.engine.config().periodic_check),
+            command(CMD_AUTOSTART, "Start with Windows", system::starts_with_system()),
+            MenuItem::Separator,
+            command(CMD_SETTINGS, "Settings...", false),
+            command(CMD_QUIT, "Quit", false),
+        ]
+    }
+}
+
+/// Starts this same program again as the settings window.
+fn open_settings(shell: Shell) {
+    let started = std::env::current_exe()
+        .and_then(|program| std::process::Command::new(program).arg("--settings").spawn());
+    if let Err(error) = started {
+        shell.notify(NAME, &format!("Could not open the settings: {error}"));
+    }
+}
