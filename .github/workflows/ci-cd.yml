@@ -1,27 +1,10 @@
-# feature/* -> pull request into release: checks
-# release   -> checks, build, pre-release (v1.2.3-rc.N)
-# main      -> checks, build, stable release (v1.2.3)
+# Runs manually (`workflow_dispatch`) or on version tags (`v*.*.*`) so routine
+# branch pushes never consume monthly GitHub Actions quota.
 name: CI/CD
 
 on:
-  pull_request:
-    branches: [release, main]
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - rustfmt.toml
-      - "crates/**"
-      - "installer/**"
-      - .github/workflows/ci-cd.yml
   push:
-    branches: [release, main]
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - rustfmt.toml
-      - "crates/**"
-      - "installer/**"
-      - .github/workflows/ci-cd.yml
+    tags: ["v*.*.*"]
   workflow_dispatch:
 
 permissions:
@@ -52,8 +35,6 @@ jobs:
 
   check:
     name: Format, lint and test
-    # A pull request from release to main was already checked on release.
-    if: github.event_name == 'push' || github.base_ref == 'release'
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -72,7 +53,6 @@ jobs:
 
   build:
     name: Build
-    if: github.event_name == 'push'
     needs: check
     runs-on: windows-latest
     timeout-minutes: 45
@@ -144,7 +124,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
-          if [ "$GITHUB_REF_NAME" = "main" ]; then
+          if [ "$GITHUB_REF_TYPE" = "tag" ] || [ "$GITHUB_REF_NAME" = "main" ]; then
             tag="v$VERSION"
             kind=(--latest)
           else
