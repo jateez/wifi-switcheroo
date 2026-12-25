@@ -29,17 +29,101 @@ pub struct Config {
     pub rules: Vec<Rule>,
 }
 
-/// Pairs one app (and optionally a browser URL filter) with one saved Wi-Fi network.
+/// Pairs one app (and optionally a browser URL filter) with one or more saved Wi-Fi networks
+/// in priority order. If none are in range, the app stays on the current Wi-Fi.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
     /// Path of the program.
     pub app: String,
-    /// Name of the saved Wi-Fi network.
+    /// Primary saved Wi-Fi network (priority #1).
     pub network: String,
+    /// Optional fallback Wi-Fi networks tried in order when `network` is out of range.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<String>,
     /// Optional URL/host filter for browsers (e.g. `staging.example.com` or `*.internal.local`).
     /// When omitted, matches any URL (or acts as a fallback when no URL-specific rule matches).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+}
+
+impl Rule {
+    /// Ordered, deduplicated Wi-Fi priority list: primary first, then fallbacks.
+    pub fn networks(&self) -> Vec<String> {
+        let mut list = Vec::with_capacity(1 + self.fallbacks.len());
+        for name in std::iter::once(&self.network).chain(self.fallbacks.iter()) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && !list.iter().any(|existing| existing == trimmed) {
+                list.push(trimmed.to_owned());
+            }
+        }
+        list
+    }
+
+    /// Replaces the network at `slot` (`0` = primary, `1..` = fallbacks).
+    /// If `name` already exists in another slot, the two slots are swapped so order stays unique.
+    pub fn set_network_at(&mut self, slot: usize, name: String) {
+        let mut list = self.networks();
+        if slot >= list.len() {
+            return;
+        }
+        if let Some(other) = list.iter().position(|existing| *existing == name) {
+            list.swap(slot, other);
+        } else {
+            list[slot] = name;
+        }
+        self.apply_networks(list);
+    }
+
+    /// Appends a fallback network if it is not already in this rule's priority list.
+    pub fn add_fallback(&mut self, name: String) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut list = self.networks();
+        if !list.iter().any(|existing| existing == trimmed) {
+            list.push(trimmed.to_owned());
+            self.apply_networks(list);
+        }
+    }
+
+    /// Removes the network at `slot` when at least one other network remains.
+    pub fn remove_network_at(&mut self, slot: usize) {
+        let mut list = self.networks();
+        if list.len() <= 1 || slot >= list.len() {
+            return;
+        }
+        list.remove(slot);
+        self.apply_networks(list);
+    }
+
+    /// Moves the network at `slot` one priority step higher (towards index 0).
+    pub fn move_network_up(&mut self, slot: usize) {
+        let mut list = self.networks();
+        if slot == 0 || slot >= list.len() {
+            return;
+        }
+        list.swap(slot, slot - 1);
+        self.apply_networks(list);
+    }
+
+    /// Moves the network at `slot` one priority step lower.
+    pub fn move_network_down(&mut self, slot: usize) {
+        let mut list = self.networks();
+        if slot + 1 >= list.len() {
+            return;
+        }
+        list.swap(slot, slot + 1);
+        self.apply_networks(list);
+    }
+
+    fn apply_networks(&mut self, mut list: Vec<String>) {
+        if let Some(first) = list.first().cloned() {
+            self.network = first;
+            list.remove(0);
+            self.fallbacks = list;
+        }
+    }
 }
 
 impl Default for Config {
@@ -78,13 +162,23 @@ impl Config {
         Duration::from_secs(self.check_every_seconds.clamp(MIN_CHECK_SECONDS, MAX_CHECK_SECONDS))
     }
 
-    /// The network paired with this app (and optional active browser URL), if any.
+    /// The primary network paired with this app (and optional active browser URL), if any.
+    pub fn network_for(&self, app: &str, url: Option<&str>) -> Option<&str> {
+        self.rule_for(app, url).map(|rule| rule.network.as_str())
+    }
+
+    /// The prioritized list of networks paired with this app (and optional active browser URL).
     ///
     /// URL-specific rules take priority over a generic rule for the same browser,
     /// and longer/more specific URL patterns beat shorter ones.
-    pub fn network_for(&self, app: &str, url: Option<&str>) -> Option<&str> {
+    pub fn networks_for(&self, app: &str, url: Option<&str>) -> Option<Vec<String>> {
+        let list = self.rule_for(app, url)?.networks();
+        (!list.is_empty()).then_some(list)
+    }
+
+    fn rule_for(&self, app: &str, url: Option<&str>) -> Option<&Rule> {
         let app = without_versions(app);
-        let mut best: Option<(usize, &str)> = None;
+        let mut best: Option<(usize, &Rule)> = None;
         for rule in &self.rules {
             if without_versions(&rule.app) != app {
                 continue;
@@ -100,10 +194,10 @@ impl Config {
                 None => 0,
             };
             if best.is_none_or(|(score, _)| specificity > score) {
-                best = Some((specificity, rule.network.as_str()));
+                best = Some((specificity, rule));
             }
         }
-        best.map(|(_, network)| network)
+        best.map(|(_, rule)| rule)
     }
 
     /// True if there is already a rule for this app without a URL filter.
@@ -194,7 +288,12 @@ mod tests {
 
     fn config(app: &str) -> Config {
         Config {
-            rules: vec![Rule { app: app.into(), network: "Office".into(), url: None }],
+            rules: vec![Rule {
+                app: app.into(),
+                network: "Office".into(),
+                fallbacks: Vec::new(),
+                url: None,
+            }],
             ..Config::default()
         }
     }
@@ -220,16 +319,19 @@ mod tests {
                 Rule {
                     app: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
                     network: "Home".into(),
+                    fallbacks: Vec::new(),
                     url: None,
                 },
                 Rule {
                     app: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
                     network: "StagingVPN".into(),
+                    fallbacks: vec!["OfficeBackup".into()],
                     url: Some("staging-portal".into()),
                 },
                 Rule {
                     app: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
                     network: "AdminNet".into(),
+                    fallbacks: Vec::new(),
                     url: Some("staging-portal.example.com/admin".into()),
                 },
             ],
@@ -239,6 +341,10 @@ mod tests {
         assert_eq!(
             config.network_for(chrome, Some("https://staging-portal.example.com/home")),
             Some("StagingVPN")
+        );
+        assert_eq!(
+            config.networks_for(chrome, Some("https://staging-portal.example.com/home")),
+            Some(vec!["StagingVPN".into(), "OfficeBackup".into()])
         );
         assert_eq!(
             config.network_for(chrome, Some("https://staging-portal.example.com/admin/users")),
@@ -291,5 +397,33 @@ mod tests {
     fn interval_has_a_floor() {
         let config = Config { check_every_seconds: 0, ..Config::default() };
         assert_eq!(config.check_interval(), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn rule_priority_helpers_keep_order_and_uniqueness() {
+        let mut rule = Rule {
+            app: r"C:\Apps\Mail.exe".into(),
+            network: "WifiA".into(),
+            fallbacks: Vec::new(),
+            url: None,
+        };
+        rule.add_fallback("WifiB".into());
+        rule.add_fallback("WifiC".into());
+        rule.add_fallback("WifiB".into()); // duplicate ignored
+        assert_eq!(rule.networks(), vec!["WifiA", "WifiB", "WifiC"]);
+
+        rule.move_network_up(2);
+        assert_eq!(rule.networks(), vec!["WifiA", "WifiC", "WifiB"]);
+
+        rule.move_network_up(1);
+        assert_eq!(rule.networks(), vec!["WifiC", "WifiA", "WifiB"]);
+        assert_eq!(rule.network, "WifiC");
+
+        rule.set_network_at(0, "WifiB".into());
+        assert_eq!(rule.networks(), vec!["WifiB", "WifiA", "WifiC"]);
+
+        rule.remove_network_at(0);
+        assert_eq!(rule.networks(), vec!["WifiA", "WifiC"]);
+        assert_eq!(rule.network, "WifiA");
     }
 }

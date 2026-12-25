@@ -59,8 +59,8 @@ impl Network for Device {
         self.with(|wifi| Ok(wifi.current()?.map(|connection| connection.profile)))
     }
 
-    fn is_in_range(&self, network: &str) -> Result<bool, WifiError> {
-        self.with(|wifi| Ok(wifi.in_range()?.iter().any(|name| name == network)))
+    fn in_range(&self) -> Result<Vec<String>, WifiError> {
+        self.with(Wifi::in_range)
     }
 
     fn scan(&self) -> Result<(), WifiError> {
@@ -139,8 +139,12 @@ impl Agent {
             log!("failed: {network}: {reason:?}");
             self.needs_location = matches!(reason, Reason::Error(WifiError::LocationDenied));
             let text = match reason {
-                Reason::OutOfRange => format!("{network} is not in range. Still trying."),
-                Reason::TimedOut => format!("Could not connect to {network}. Still trying."),
+                Reason::OutOfRange => {
+                    format!("{network} not in range — staying on current Wi-Fi.")
+                }
+                Reason::TimedOut => {
+                    format!("Could not connect to {network} — staying on current Wi-Fi.")
+                }
                 Reason::Error(WifiError::LocationDenied) => {
                     "Windows only shows Wi-Fi details to apps with location access. \
                      Click here to allow it."

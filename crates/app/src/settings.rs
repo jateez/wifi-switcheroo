@@ -1,19 +1,22 @@
 //! The settings window. Every change is saved and applied right away.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::{
     App, Bounds, Context, Div, ElementId, FocusHandle, FontWeight, KeyBinding, KeyDownEvent,
-    PathPromptOptions, Pixels, QuitMode, Role, SharedString, Size, Stateful, TitlebarOptions,
-    Toggled, Window, WindowBounds, WindowOptions, actions, anchored, deferred, div, point,
-    prelude::*, px, size,
+    PathPromptOptions, Pixels, QuitMode, RenderImage, Role, SharedString, Size, Stateful,
+    TitlebarOptions, Toggled, Window, WindowBounds, WindowOptions, actions, anchored, deferred,
+    div, img, point, prelude::*, px, size,
 };
 use switcheroo_core::{
     Appearance, Config, MAX_CHECK_SECONDS, MIN_CHECK_SECONDS, RecentApps, Rule, is_browser_path,
 };
 use switcheroo_platform::apps::{AppEntry, DiscoveredApps};
+use switcheroo_platform::icons::AppIcon;
 use switcheroo_platform::wifi::Wifi;
-use switcheroo_platform::{WifiError, apps, shell, system};
+use switcheroo_platform::{WifiError, apps, icons, shell, system};
 
 use crate::theme::{Theme, load_font};
 
@@ -77,6 +80,7 @@ pub fn run() {
                 cx.observe_window_activation(window, |this: &mut Settings, window, cx| {
                     if window.is_window_active() {
                         this.reload();
+                        this.request_rule_icons(cx);
                         cx.notify();
                     }
                 })
@@ -97,6 +101,7 @@ pub fn run() {
                 window.focus(&focus, cx);
                 let mut settings =
                     Settings::new(load_font(cx), focus, search_focus, interval_focus, url_focus);
+                settings.request_rule_icons(cx);
                 settings.refresh_apps(cx);
                 settings
             })
@@ -118,7 +123,8 @@ pub fn run() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Menu {
     Apps,
-    Network(usize),
+    Network { rule: usize, slot: usize },
+    AddFallback(usize),
 }
 
 struct Settings {
@@ -136,6 +142,8 @@ struct Settings {
     connected: Option<String>,
     discovered: DiscoveredApps,
     apps_loaded: bool,
+    icons: HashMap<String, Option<Arc<RenderImage>>>,
+    icons_pending: HashSet<String>,
     app_query: String,
     interval_input: String,
     /// True right after clicking the interval input so the first typed digit replaces it cleanly.
@@ -169,6 +177,8 @@ impl Settings {
             connected: None,
             discovered: DiscoveredApps::default(),
             apps_loaded: false,
+            icons: HashMap::new(),
+            icons_pending: HashSet::new(),
             app_query: String::new(),
             interval_input: Config::default().check_every_seconds.to_string(),
             interval_fresh: false,
@@ -215,12 +225,87 @@ impl Settings {
         cx.spawn(async move |this, cx| {
             let discovered = job.await;
             let _ = this.update(cx, |this, cx| {
+                let paths: Vec<PathBuf> = discovered
+                    .open
+                    .iter()
+                    .chain(discovered.frequent.iter())
+                    .chain(discovered.installed.iter())
+                    .map(|e| e.path.clone())
+                    .collect();
                 this.discovered = discovered;
                 this.apps_loaded = true;
+                this.request_icons(paths, cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn request_rule_icons(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<PathBuf> = self.config.rules.iter().map(|r| PathBuf::from(&r.app)).collect();
+        self.request_icons(paths, cx);
+    }
+
+    fn request_icons(&mut self, paths: impl IntoIterator<Item = PathBuf>, cx: &mut Context<Self>) {
+        let mut batch = Vec::new();
+        for path in paths {
+            let key = icon_cache_key(&path);
+            if !self.icons.contains_key(&key) && self.icons_pending.insert(key) {
+                batch.push(path);
+            }
+        }
+        if batch.is_empty() {
+            return;
+        }
+        let job = cx.background_spawn(async move { icons::app_icons(&batch) });
+        cx.spawn(async move |this, cx| {
+            let extracted = job.await;
+            let _ = this.update(cx, |this, cx| {
+                for (path, icon) in extracted {
+                    let key = icon_cache_key(&path);
+                    this.icons_pending.remove(&key);
+                    this.icons.insert(key, icon.and_then(to_render_image));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn app_icon_box(
+        &self,
+        path: &Path,
+        name: &str,
+        compact: bool,
+        muted: bool,
+        theme: Theme,
+    ) -> Div {
+        let (box_px, icon_px, radius_px) = if compact { (26., 18., 4.) } else { (32., 20., 5.) };
+        let initial: String = name
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .map(|c| c.to_ascii_uppercase().to_string())
+            .unwrap_or_else(|| "A".to_owned());
+        let icon_img = self.icons.get(&icon_cache_key(path)).and_then(|entry| entry.clone());
+        let container = div()
+            .size(px(box_px))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(radius_px))
+            .border_1()
+            .border_color(if muted { theme.divider } else { theme.border })
+            .bg(theme.subtle);
+        if let Some(render_img) = icon_img {
+            container.child(img(render_img).size(px(icon_px)).when(muted, |el| el.opacity(0.45)))
+        } else {
+            container
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .when(muted, |d| d.text_color(theme.muted))
+                .child(initial)
+        }
     }
 
     fn load_networks(&mut self) -> Result<(), WifiError> {
@@ -498,7 +583,10 @@ impl Settings {
             .cloned()
             .unwrap_or(existing.network);
         let insert_at = source_index + 1;
-        self.config.rules.insert(insert_at, Rule { app: existing.app, network, url: None });
+        self.config.rules.insert(
+            insert_at,
+            Rule { app: existing.app, network, fallbacks: Vec::new(), url: None },
+        );
         self.save(cx);
         self.start_url_edit(insert_at, window, cx);
     }
@@ -514,7 +602,8 @@ impl Settings {
             self.problem = Some(format!("{} already has a rule.", apps::app_name(path)).into());
         } else if let Some(network) = self.connected.clone().or(self.networks.first().cloned()) {
             let new_index = self.config.rules.len();
-            self.config.rules.push(Rule { app, network, url: None });
+            self.config.rules.push(Rule { app, network, fallbacks: Vec::new(), url: None });
+            self.request_icons([path.to_path_buf()], cx);
             self.save(cx);
             if browser
                 && already_has_generic
@@ -561,12 +650,6 @@ impl Settings {
         let browser = is_browser_path(&path_str);
         let added = self.config.has_generic_rule(&path_str);
         let blocked = added && !browser;
-        let initial: String = entry
-            .name
-            .chars()
-            .find(|c| c.is_alphanumeric())
-            .map(|c| c.to_ascii_uppercase().to_string())
-            .unwrap_or_else(|| "A".to_owned());
         let exe_name =
             entry.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
         div()
@@ -583,22 +666,7 @@ impl Settings {
             .cursor_pointer()
             .hover(move |style| style.bg(theme.hover))
             .focus_visible(move |style| style.bg(theme.hover))
-            .child(
-                div()
-                    .size(px(24.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(if blocked { theme.divider } else { theme.border })
-                    .bg(theme.subtle)
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .when(blocked, |d| d.text_color(theme.muted))
-                    .child(initial),
-            )
+            .child(self.app_icon_box(&entry.path, &entry.name, true, blocked, theme))
             .child(
                 div()
                     .flex_1()
@@ -785,31 +853,55 @@ impl Settings {
     fn network_menu(
         &self,
         index: usize,
+        slot: Option<usize>,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let existing: Vec<String> =
+            self.config.rules.get(index).map(Rule::networks).unwrap_or_default();
+        let adding = slot.is_none();
         let items: Vec<_> = self
             .networks
             .iter()
+            .filter(|network| !adding || !existing.iter().any(|e| e == *network))
             .enumerate()
             .map(|(i, network)| {
                 let chosen = network.clone();
                 let connected = self.connected.as_ref() == Some(network);
+                let in_slot = existing.iter().position(|e| e == network);
                 menu_item(("network", i), theme)
                     .child(div().flex_1().min_w_0().truncate().child(network.clone()))
                     .when(connected, |item| {
                         item.child(badge("Live", theme.success_bg, theme.success, theme.success))
                     })
+                    .when(!adding && in_slot.is_some() && in_slot != slot, |item| {
+                        let rank = in_slot.unwrap_or(0) + 1;
+                        item.child(badge(
+                            format!("#{rank}"),
+                            theme.subtle,
+                            theme.divider,
+                            theme.muted,
+                        ))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(rule) = this.config.rules.get_mut(index) {
-                            rule.network = chosen.clone();
+                            match slot {
+                                Some(slot) => rule.set_network_at(slot, chosen.clone()),
+                                None => rule.add_fallback(chosen.clone()),
+                            }
                             this.save(cx);
                         }
                     }))
             })
             .collect();
         let empty = items.is_empty();
-        popup(px(250.), theme).child(caption("SAVED NETWORKS", theme)).child(
+        let title = if adding { "ADD FALLBACK WI-FI" } else { "SAVED NETWORKS" };
+        let empty_msg = if adding {
+            "All saved Wi-Fi networks are already in this list"
+        } else {
+            "No saved Wi-Fi networks"
+        };
+        popup(px(250.), theme).child(caption(title, theme)).child(
             div()
                 .id("saved-networks")
                 .flex()
@@ -818,12 +910,7 @@ impl Settings {
                 .overflow_y_scroll()
                 .when(empty, |list| {
                     list.child(
-                        div()
-                            .px_2()
-                            .py_2()
-                            .text_xs()
-                            .text_color(theme.muted)
-                            .child("No saved Wi-Fi networks"),
+                        div().px_2().py_2().text_xs().text_color(theme.muted).child(empty_msg),
                     )
                 })
                 .children(items),
@@ -912,16 +999,11 @@ impl Settings {
     ) -> impl IntoElement + use<> {
         let rule = &self.config.rules[index];
         let name = self.names.get(index).cloned().unwrap_or_default();
-        let initial: String = name
-            .chars()
-            .find(|c| c.is_alphanumeric())
-            .map(|c| c.to_ascii_uppercase().to_string())
-            .unwrap_or_else(|| "A".to_owned());
-        let is_live = self.connected.as_deref() == Some(rule.network.as_str());
-        let missing =
-            !self.networks.is_empty() && !self.networks.iter().any(|n| n == &rule.network);
-        let menu = (self.menu == Some(Menu::Network(index)))
-            .then(|| floating(self.network_menu(index, theme, cx)));
+        let priority_list = rule.networks();
+        let has_fallbacks = priority_list.len() > 1;
+        let can_add_fallback = self.networks.iter().any(|n| !priority_list.iter().any(|p| p == n));
+        let any_missing = !self.networks.is_empty()
+            && priority_list.iter().any(|net| !self.networks.iter().any(|n| n == net));
         let is_browser = is_browser_path(&rule.app);
         let editing_url =
             self.url_edit.as_ref().filter(|(i, _)| *i == index).map(|(_, s)| s.clone());
@@ -932,22 +1014,141 @@ impl Settings {
             .map(|u| format!("URL: {u}"))
             .unwrap_or_else(|| "Any URL (click to filter)".to_owned());
         let has_url = rule.url.as_deref().is_some_and(|u| !u.trim().is_empty());
-        row(theme, index == 0)
-            .child(
+        let add_fallback_menu = (self.menu == Some(Menu::AddFallback(index)))
+            .then(|| floating(self.network_menu(index, None, theme, cx)));
+
+        let network_slots: Vec<_> = priority_list
+            .iter()
+            .enumerate()
+            .map(|(slot, net)| {
+                let is_live = self.connected.as_deref() == Some(net.as_str());
+                let slot_missing =
+                    !self.networks.is_empty() && !self.networks.iter().any(|n| n == net);
+                let menu = (self.menu == Some(Menu::Network { rule: index, slot }))
+                    .then(|| floating(self.network_menu(index, Some(slot), theme, cx)));
+                let slot_id = index * 100 + slot;
+                let total_slots = priority_list.len();
                 div()
-                    .size(px(32.))
-                    .flex_none()
                     .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.subtle)
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .child(initial),
-            )
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                button(("choose-network", slot_id), theme)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(if slot == 0 { 32. } else { 28. }))
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .when(slot_missing, |b| b.border_color(theme.warning))
+                                    .aria_label(format!(
+                                        "Priority {} network for {name}: {net}",
+                                        slot + 1
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .when(has_fallbacks, |d| {
+                                                d.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.muted)
+                                                        .child(format!("{}.", slot + 1)),
+                                                )
+                                            })
+                                            .when(is_live, |d| {
+                                                d.child(
+                                                    div()
+                                                        .size(px(7.))
+                                                        .flex_none()
+                                                        .rounded_full()
+                                                        .bg(theme.success),
+                                                )
+                                            })
+                                            .child(div().truncate().child(net.clone())),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(theme.muted).child("\u{25BE}"),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.toggle_menu(
+                                            Menu::Network { rule: index, slot },
+                                            window,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                            .when(has_fallbacks && slot > 0, |r| {
+                                r.child(
+                                    mini_icon_button(
+                                        ("net-up", slot_id),
+                                        "Move up in priority",
+                                        "\u{2191}",
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if let Some(rule) = this.config.rules.get_mut(index) {
+                                                rule.move_network_up(slot);
+                                                this.save(cx);
+                                            }
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(has_fallbacks && slot + 1 < total_slots, |r| {
+                                r.child(
+                                    mini_icon_button(
+                                        ("net-down", slot_id),
+                                        "Move down in priority",
+                                        "\u{2193}",
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if let Some(rule) = this.config.rules.get_mut(index) {
+                                                rule.move_network_down(slot);
+                                                this.save(cx);
+                                            }
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(has_fallbacks, |r| {
+                                r.child(
+                                    mini_icon_button(
+                                        ("net-del", slot_id),
+                                        "Remove fallback network",
+                                        "\u{00D7}",
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if let Some(rule) = this.config.rules.get_mut(index) {
+                                                rule.remove_network_at(slot);
+                                                this.save(cx);
+                                            }
+                                        },
+                                    )),
+                                )
+                            }),
+                    )
+                    .children(menu)
+            })
+            .collect();
+
+        row(theme, index == 0)
+            .items_start()
+            .child(self.app_icon_box(Path::new(&rule.app), &name, false, false, theme))
             .child(
                 div()
                     .flex_1()
@@ -1044,7 +1245,7 @@ impl Settings {
                                 ),
                         )
                     })
-                    .when(missing, |col| {
+                    .when(any_missing, |col| {
                         col.child(div().pt(px(2.)).flex().child(badge(
                             "Profile missing in Windows",
                             theme.warning_bg,
@@ -1053,41 +1254,64 @@ impl Settings {
                         )))
                     }),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w(px(184.))
-                    .child(
-                        button(("choose-network", index), theme)
+            .child(div().flex().flex_col().gap(px(4.)).w(px(214.)).children(network_slots).when(
+                can_add_fallback || has_fallbacks,
+                |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .items_center()
                             .justify_between()
                             .gap_2()
-                            .aria_label(format!("Network for {name}: {}", rule.network))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .when(is_live, |d| {
-                                        d.child(
+                            .pt(px(2.))
+                            .when(can_add_fallback, |bar| {
+                                bar.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
                                             div()
-                                                .size(px(7.))
-                                                .flex_none()
-                                                .rounded_full()
-                                                .bg(theme.success),
+                                                .id(("add-fallback", index))
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(theme.divider)
+                                                .bg(theme.card)
+                                                .text_xs()
+                                                .text_color(theme.muted)
+                                                .cursor_pointer()
+                                                .hover(move |s| {
+                                                    s.border_color(theme.border)
+                                                        .bg(theme.hover)
+                                                        .text_color(theme.text)
+                                                })
+                                                .child("+ Fallback Wi-Fi")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.toggle_menu(
+                                                            Menu::AddFallback(index),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    },
+                                                )),
                                         )
-                                    })
-                                    .child(div().truncate().child(rule.network.clone())),
-                            )
-                            .child(div().text_xs().text_color(theme.muted).child("\u{25BE}"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.toggle_menu(Menu::Network(index), window, cx)
-                            })),
+                                        .children(add_fallback_menu),
+                                )
+                            })
+                            .when(has_fallbacks, |bar| {
+                                bar.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted)
+                                        .truncate()
+                                        .child("else: current"),
+                                )
+                            }),
                     )
-                    .children(menu),
-            )
+                },
+            ))
             .child(
                 plain_button(("remove", index), theme)
                     .aria_label(format!("Remove the rule for {name}"))
@@ -1586,6 +1810,34 @@ fn plain_button(id: impl Into<ElementId>, theme: Theme) -> Stateful<Div> {
         .focus_visible(move |style| style.border_color(theme.text))
 }
 
+fn mini_icon_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    symbol: &'static str,
+    theme: Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .tab_index(0)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(24.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(theme.divider)
+        .bg(theme.card)
+        .text_xs()
+        .text_color(theme.muted)
+        .cursor_pointer()
+        .hover(move |style| style.border_color(theme.border).bg(theme.hover).text_color(theme.text))
+        .focus_visible(move |style| style.border_color(theme.text))
+        .child(symbol)
+}
+
 fn switch(id: &'static str, label: &'static str, on: bool, theme: Theme) -> Stateful<Div> {
     div()
         .id(id)
@@ -1657,4 +1909,13 @@ fn menu_item(id: impl Into<ElementId>, theme: Theme) -> Stateful<Div> {
 /// Draws a menu on top of everything else, below the button before it.
 fn floating(menu: impl IntoElement) -> impl IntoElement {
     deferred(anchored().snap_to_window_with_margin(px(8.)).child(menu)).priority(1)
+}
+
+fn icon_cache_key(path: &Path) -> String {
+    path.to_string_lossy().to_ascii_lowercase()
+}
+
+fn to_render_image(icon: AppIcon) -> Option<Arc<RenderImage>> {
+    let buffer = image::RgbaImage::from_raw(icon.width, icon.height, icon.bgra)?;
+    Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
 }

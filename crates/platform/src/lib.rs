@@ -8,7 +8,7 @@ use std::fmt;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use crate::windows::{apps, foreground, shell, system, wifi};
+pub use crate::windows::{apps, foreground, icons, shell, system, wifi};
 
 /// The Wi-Fi network the device is connected to.
 #[derive(Debug, Clone, PartialEq, Eq)]
