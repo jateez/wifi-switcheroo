@@ -93,3 +93,7 @@ cargo run -p switcheroo-platform --example probe
 | `installer/wifi-switcheroo.iss` | Per-user Inno Setup 6 Windows installer script |
 
 The settings UI bundles the [Inter](https://rsms.inter) font under the SIL Open Font License in `crates/app/assets/fonts/inter`.
+
+## License
+
+Licensed under the [MIT License](LICENSE).
