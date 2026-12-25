@@ -1,0 +1,3 @@
+/target
+# Holds a folder path that is different on every computer.
+/.cargo/config.toml
