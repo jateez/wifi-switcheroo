@@ -6,8 +6,23 @@ name: CI/CD
 on:
   pull_request:
     branches: [release, main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - rustfmt.toml
+      - "crates/**"
+      - "installer/**"
+      - .github/workflows/ci-cd.yml
   push:
     branches: [release, main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - rustfmt.toml
+      - "crates/**"
+      - "installer/**"
+      - .github/workflows/ci-cd.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
