@@ -17,8 +17,16 @@ const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("WifiSwitcheroo");
 
 pub fn config_file() -> PathBuf {
+    data_dir().join("config.toml")
+}
+
+pub fn recent_apps_file() -> PathBuf {
+    data_dir().join("recent_apps.toml")
+}
+
+fn data_dir() -> PathBuf {
     let folder = env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(env::temp_dir);
-    folder.join("wifi-switcheroo").join("config.toml")
+    folder.join("wifi-switcheroo")
 }
 
 /// What Windows should run at sign-in.

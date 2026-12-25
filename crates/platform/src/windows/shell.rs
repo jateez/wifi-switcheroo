@@ -44,7 +44,7 @@ const RECHECK_APP_MS: u32 = 1000;
 /// Something the background program has to react to.
 #[derive(Debug)]
 pub enum Input {
-    AppChanged(Option<PathBuf>),
+    AppChanged(Option<PathBuf>, Option<String>),
     NetworkChanged,
     Timer,
     SettingsSaved,
@@ -159,12 +159,12 @@ impl Shell {
     }
 
     fn check_app(self) {
-        let app = foreground::current_app();
+        let (app, url) = foreground::current_app_and_url();
         // A Store app that is still starting has no window of its own yet.
         if app.is_none() {
             unsafe { SetTimer(Some(self.window), TIMER_RECHECK_APP, RECHECK_APP_MS, None) };
         }
-        self.send(Input::AppChanged(app));
+        self.send(Input::AppChanged(app, url));
     }
 
     fn show_menu(self) {
@@ -271,14 +271,16 @@ pub fn run<H: Handler + 'static>(
         WINDOW.store(window.0 as isize, Ordering::Relaxed);
 
         shell.add_icon();
-        // Restoring a minimized window does not count as a foreground change.
-        let hooks: Vec<HWINEVENTHOOK> = [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND]
-            .into_iter()
-            .map(|event| {
-                SetWinEventHook(event, event, None, Some(app_hook), 0, 0, WINEVENT_OUTOFCONTEXT)
-            })
-            .filter(|h| !h.is_invalid())
-            .collect();
+        // Restoring a minimized window does not count as a foreground change,
+        // and switching browser tabs updates the foreground window's title.
+        let hooks: Vec<HWINEVENTHOOK> =
+            [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_OBJECT_NAMECHANGE]
+                .into_iter()
+                .map(|event| {
+                    SetWinEventHook(event, event, None, Some(app_hook), 0, 0, WINEVENT_OUTOFCONTEXT)
+                })
+                .filter(|h| !h.is_invalid())
+                .collect();
         shell.check_app();
 
         let mut message = MSG::default();
@@ -295,13 +297,22 @@ pub fn run<H: Handler + 'static>(
 
 unsafe extern "system" fn app_hook(
     _: HWINEVENTHOOK,
-    _: u32,
-    _: HWND,
-    _: i32,
-    _: i32,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
     _: u32,
     _: u32,
 ) {
+    // Only react to top-level title changes on the active foreground window (e.g. browser tabs).
+    if event == EVENT_OBJECT_NAMECHANGE
+        && (id_object != OBJID_WINDOW.0
+            || id_child != 0
+            || hwnd.is_invalid()
+            || hwnd != unsafe { GetForegroundWindow() })
+    {
+        return;
+    }
     let window = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
     // Handled later from the event loop, never in the middle of other work.
     let _ = unsafe { PostMessageW(Some(window), MSG_APP, WPARAM(0), LPARAM(0)) };
@@ -319,7 +330,10 @@ unsafe extern "system" fn window_proc(
             let _ = unsafe { KillTimer(Some(window), wparam.0) };
             match wparam.0 {
                 TIMER_WAKE => shell.send(Input::Timer),
-                _ => shell.send(Input::AppChanged(foreground::current_app())),
+                _ => {
+                    let (app, url) = foreground::current_app_and_url();
+                    shell.send(Input::AppChanged(app, url));
+                }
             }
         }
         MSG_APP => shell.check_app(),

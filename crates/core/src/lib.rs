@@ -2,6 +2,11 @@
 
 pub mod config;
 pub mod engine;
+pub mod recents;
 
-pub use config::{Appearance, Config, Rule};
+pub use config::{
+    Appearance, Config, MAX_CHECK_SECONDS, MIN_CHECK_SECONDS, Rule, is_browser_path, url_matches,
+    without_versions,
+};
 pub use engine::{Engine, Event, Network, Reason};
+pub use recents::{RecentApp, RecentApps};

@@ -5,7 +5,7 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use switcheroo_core::{Config, Engine, Event, Network, Reason};
+use switcheroo_core::{Config, Engine, Event, Network, Reason, RecentApps};
 use switcheroo_platform::shell::{self, Handler, Input, MenuItem, Shell};
 use switcheroo_platform::wifi::Wifi;
 use switcheroo_platform::{WifiError, system};
@@ -78,16 +78,26 @@ struct Agent {
     engine: Engine,
     device: Device,
     config_file: PathBuf,
+    recent_file: PathBuf,
+    recents: RecentApps,
+    own_exe: Option<PathBuf>,
+    last_recorded: Option<PathBuf>,
     /// Set when the last notification was about location access.
     needs_location: bool,
 }
 
 impl Agent {
     fn new(shell: Shell) -> Self {
+        let recent_file = system::recent_apps_file();
+        let recents = RecentApps::load(&recent_file).unwrap_or_default();
         let mut agent = Self {
             engine: Engine::new(Config::default()),
             device: Device { wifi: RefCell::new(None), shell },
             config_file: system::config_file(),
+            recent_file,
+            recents,
+            own_exe: std::env::current_exe().ok(),
+            last_recorded: None,
             needs_location: false,
         };
         agent.reload(shell);
@@ -96,6 +106,18 @@ impl Agent {
             log!("wifi: {error}");
         }
         agent
+    }
+
+    fn record_recent(&mut self, path: &PathBuf) {
+        if self.own_exe.as_ref() == Some(path) || self.last_recorded.as_ref() == Some(path) {
+            return;
+        }
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+            return;
+        }
+        self.last_recorded = Some(path.clone());
+        self.recents.record_now(&path.to_string_lossy());
+        let _ = self.recents.save(&self.recent_file);
     }
 
     fn reload(&mut self, shell: Shell) {
@@ -170,9 +192,12 @@ impl Handler for Agent {
         log!("{input:?}");
         let now = Instant::now();
         match input {
-            Input::AppChanged(app) => {
+            Input::AppChanged(app, url) => {
+                if let Some(path) = &app {
+                    self.record_recent(path);
+                }
                 let app = app.map(|path| path.to_string_lossy().into_owned());
-                self.engine.app_changed(app, now);
+                self.engine.app_changed(app, url, now);
             }
             Input::NetworkChanged => self.engine.network_changed(now),
             Input::Timer => {}

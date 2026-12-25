@@ -66,6 +66,7 @@ pub struct Engine {
     config: Config,
     paused: bool,
     app: Option<String>,
+    url: Option<String>,
     /// The network the app in front needs.
     target: Option<String>,
     phase: Phase,
@@ -81,6 +82,7 @@ impl Engine {
             config,
             paused: false,
             app: None,
+            url: None,
             target: None,
             phase: Phase::Checking,
             wake: None,
@@ -115,10 +117,11 @@ impl Engine {
         }
     }
 
-    /// Another app came to the front.
-    pub fn app_changed(&mut self, app: Option<String>, now: Instant) {
+    /// Another app came to the front, or the active browser tab navigated to a new URL.
+    pub fn app_changed(&mut self, app: Option<String>, url: Option<String>, now: Instant) {
         self.app = app;
-        // Two apps can share a network, so this may change nothing.
+        self.url = url;
+        // Two apps (or two tabs) can share a network, so this may change nothing.
         if self.wanted() != self.target.as_deref() {
             self.start_over(now);
         }
@@ -138,9 +141,9 @@ impl Engine {
         }
     }
 
-    /// The network the app in front is paired with.
+    /// The network the app (and optional active browser URL) in front is paired with.
     fn wanted(&self) -> Option<&str> {
-        self.config.network_for(self.app.as_deref()?)
+        self.config.network_for(self.app.as_deref()?, self.url.as_deref())
     }
 
     fn start_over(&mut self, now: Instant) {
@@ -274,7 +277,8 @@ mod tests {
     }
 
     fn engine(periodic_check: bool) -> Engine {
-        let rule = |app: &str, network: &str| Rule { app: app.into(), network: network.into() };
+        let rule =
+            |app: &str, network: &str| Rule { app: app.into(), network: network.into(), url: None };
         Engine::new(Config {
             periodic_check,
             check_every_seconds: 30,
@@ -306,7 +310,7 @@ mod tests {
     #[test]
     fn switches_only_after_the_app_settles() {
         let (mut engine, fake, t) = (engine(true), Fake::on("Home"), Instant::now());
-        engine.app_changed(app("mail"), t);
+        engine.app_changed(app("mail"), None, t);
         run_until(&mut engine, &fake, t + secs(1));
         assert_eq!(fake.connects.get(), 0);
         run_until(&mut engine, &fake, t + secs(2));
@@ -315,10 +319,33 @@ mod tests {
     }
 
     #[test]
+    fn browser_tab_url_change_switches_between_specific_and_fallback_network() {
+        let mut engine = Engine::new(Config {
+            rules: vec![
+                Rule {
+                    app: "chrome.exe".into(),
+                    network: "Office".into(),
+                    url: Some("staging-app".into()),
+                },
+                Rule { app: "chrome.exe".into(), network: "Home".into(), url: None },
+            ],
+            ..Config::default()
+        });
+        let (fake, t) = (Fake::on("Home"), Instant::now());
+        engine.app_changed(app("chrome.exe"), Some("https://staging-app.example.com".into()), t);
+        run_until(&mut engine, &fake, t + secs(2));
+        assert_eq!(fake.current.borrow().as_deref(), Some("Office"));
+
+        engine.app_changed(app("chrome.exe"), Some("https://docs.rs".into()), t + secs(5));
+        run_until(&mut engine, &fake, t + secs(7));
+        assert_eq!(fake.current.borrow().as_deref(), Some("Home"));
+    }
+
+    #[test]
     fn passing_through_an_app_does_nothing() {
         let (mut engine, fake, t) = (engine(true), Fake::on("Home"), Instant::now());
-        engine.app_changed(app("mail"), t);
-        engine.app_changed(app("browser"), t + secs(1));
+        engine.app_changed(app("mail"), None, t);
+        engine.app_changed(app("browser"), None, t + secs(1));
         assert_eq!(engine.next_wake(), None);
         run_until(&mut engine, &fake, t + secs(60));
         assert_eq!(fake.connects.get(), 0);
@@ -327,15 +354,15 @@ mod tests {
     #[test]
     fn apps_sharing_a_network_do_not_restart_the_wait() {
         let (mut engine, t) = (engine(true), Instant::now());
-        engine.app_changed(app("mail"), t);
-        engine.app_changed(app("chat"), t + secs(1));
+        engine.app_changed(app("mail"), None, t);
+        engine.app_changed(app("chat"), None, t + secs(1));
         assert_eq!(engine.next_wake(), Some(t + secs(2)));
     }
 
     #[test]
     fn already_on_the_right_network() {
         let (mut engine, fake, t) = (engine(true), Fake::on("Office"), Instant::now());
-        engine.app_changed(app("mail"), t);
+        engine.app_changed(app("mail"), None, t);
         run_until(&mut engine, &fake, t + secs(300));
         assert_eq!(fake.connects.get(), 0);
     }
@@ -343,7 +370,7 @@ mod tests {
     #[test]
     fn periodic_check_corrects_the_network() {
         let (mut engine, fake, t) = (engine(true), Fake::on("Office"), Instant::now());
-        engine.app_changed(app("mail"), t);
+        engine.app_changed(app("mail"), None, t);
         run_until(&mut engine, &fake, t + secs(3));
         fake.move_to("Home");
         run_until(&mut engine, &fake, t + secs(31));
@@ -355,7 +382,7 @@ mod tests {
     #[test]
     fn network_events_are_handled_right_away() {
         let (mut engine, fake, t) = (engine(true), Fake::on("Office"), Instant::now());
-        engine.app_changed(app("mail"), t);
+        engine.app_changed(app("mail"), None, t);
         run_until(&mut engine, &fake, t + secs(3));
         fake.move_to("Home");
         engine.network_changed(t + secs(5));
@@ -366,7 +393,7 @@ mod tests {
     #[test]
     fn with_periodic_check_off_it_switches_once_then_stays_idle() {
         let (mut engine, fake, t) = (engine(false), Fake::on("Home"), Instant::now());
-        engine.app_changed(app("mail"), t);
+        engine.app_changed(app("mail"), None, t);
         run_until(&mut engine, &fake, t + secs(2));
         engine.network_changed(t + secs(3));
         run_until(&mut engine, &fake, t + secs(3));
@@ -381,7 +408,7 @@ mod tests {
     fn never_leaves_the_current_network_for_one_out_of_range() {
         let (mut engine, fake, t) = (engine(true), Fake::on("Home"), Instant::now());
         fake.in_range.set(false);
-        engine.app_changed(app("mail"), t);
+        engine.app_changed(app("mail"), None, t);
         let events = run_until(&mut engine, &fake, t + secs(3600));
         assert_eq!(
             events,
@@ -396,7 +423,7 @@ mod tests {
     fn connects_as_soon_as_a_scan_finds_the_network() {
         let (mut engine, fake, t) = (engine(true), Fake::on("Home"), Instant::now());
         fake.in_range.set(false);
-        engine.app_changed(app("mail"), t);
+        engine.app_changed(app("mail"), None, t);
         run_until(&mut engine, &fake, t + secs(2));
         fake.in_range.set(true);
         engine.network_changed(t + secs(4));
@@ -408,7 +435,7 @@ mod tests {
     fn a_connection_that_never_comes_up_times_out() {
         let (mut engine, fake, t) = (engine(true), Fake::on("Home"), Instant::now());
         fake.joins.set(false);
-        engine.app_changed(app("mail"), t);
+        engine.app_changed(app("mail"), None, t);
         run_until(&mut engine, &fake, t + secs(2));
         // The disconnect that comes first must not trigger a second attempt.
         engine.network_changed(t + secs(3));
@@ -422,10 +449,10 @@ mod tests {
     fn leaving_and_returning_keeps_the_retry_delay() {
         let (mut engine, fake, t) = (engine(true), Fake::on("Home"), Instant::now());
         fake.in_range.set(false);
-        engine.app_changed(app("mail"), t);
+        engine.app_changed(app("mail"), None, t);
         assert_eq!(run_until(&mut engine, &fake, t + secs(7)).len(), 1);
-        engine.app_changed(app("browser"), t + secs(8));
-        engine.app_changed(app("mail"), t + secs(9));
+        engine.app_changed(app("browser"), None, t + secs(8));
+        engine.app_changed(app("mail"), None, t + secs(9));
         assert_eq!(engine.next_wake(), Some(t + secs(37)));
         assert!(run_until(&mut engine, &fake, t + secs(60)).is_empty());
     }
@@ -434,7 +461,7 @@ mod tests {
     fn a_new_problem_after_recovery_is_reported_again() {
         let (mut engine, fake, t) = (engine(true), Fake::on("Home"), Instant::now());
         fake.broken.set(true);
-        engine.app_changed(app("mail"), t);
+        engine.app_changed(app("mail"), None, t);
         assert_eq!(run_until(&mut engine, &fake, t + secs(2)).len(), 1);
         fake.broken.set(false);
         assert!(run_until(&mut engine, &fake, t + secs(100)).is_empty());
@@ -446,7 +473,7 @@ mod tests {
     #[test]
     fn pausing_stops_everything_until_resumed() {
         let (mut engine, fake, t) = (engine(true), Fake::on("Home"), Instant::now());
-        engine.app_changed(app("mail"), t);
+        engine.app_changed(app("mail"), None, t);
         engine.set_paused(true, t);
         engine.network_changed(t + secs(5));
         assert_eq!(engine.next_wake(), None);
@@ -460,9 +487,9 @@ mod tests {
     #[test]
     fn resuming_with_no_paired_app_stays_idle() {
         let (mut engine, t) = (engine(true), Instant::now());
-        engine.app_changed(app("mail"), t);
+        engine.app_changed(app("mail"), None, t);
         engine.set_paused(true, t);
-        engine.app_changed(app("browser"), t);
+        engine.app_changed(app("browser"), None, t);
         engine.set_paused(false, t);
         assert_eq!(engine.next_wake(), None);
     }
@@ -470,7 +497,7 @@ mod tests {
     #[test]
     fn removing_the_rule_stops_the_checks() {
         let (mut engine, t) = (engine(true), Instant::now());
-        engine.app_changed(app("mail"), t);
+        engine.app_changed(app("mail"), None, t);
         engine.set_config(Config::default(), t);
         assert_eq!(engine.next_wake(), None);
     }

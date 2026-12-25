@@ -6,7 +6,8 @@ use std::{fs, io};
 
 use serde::{Deserialize, Serialize};
 
-const MIN_CHECK_SECONDS: u64 = 5;
+pub const MIN_CHECK_SECONDS: u64 = 5;
+pub const MAX_CHECK_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -28,13 +29,17 @@ pub struct Config {
     pub rules: Vec<Rule>,
 }
 
-/// Pairs one app with one saved Wi-Fi network.
+/// Pairs one app (and optionally a browser URL filter) with one saved Wi-Fi network.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
     /// Path of the program.
     pub app: String,
     /// Name of the saved Wi-Fi network.
     pub network: String,
+    /// Optional URL/host filter for browsers (e.g. `staging.example.com` or `*.internal.local`).
+    /// When omitted, matches any URL (or acts as a fallback when no URL-specific rule matches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 impl Default for Config {
@@ -70,24 +75,106 @@ impl Config {
     }
 
     pub fn check_interval(&self) -> Duration {
-        Duration::from_secs(self.check_every_seconds.max(MIN_CHECK_SECONDS))
+        Duration::from_secs(self.check_every_seconds.clamp(MIN_CHECK_SECONDS, MAX_CHECK_SECONDS))
     }
 
-    /// The network paired with this app, if any.
-    pub fn network_for(&self, app: &str) -> Option<&str> {
+    /// The network paired with this app (and optional active browser URL), if any.
+    ///
+    /// URL-specific rules take priority over a generic rule for the same browser,
+    /// and longer/more specific URL patterns beat shorter ones.
+    pub fn network_for(&self, app: &str, url: Option<&str>) -> Option<&str> {
         let app = without_versions(app);
-        self.rules
-            .iter()
-            .find(|rule| without_versions(&rule.app) == app)
-            .map(|rule| rule.network.as_str())
+        let mut best: Option<(usize, &str)> = None;
+        for rule in &self.rules {
+            if without_versions(&rule.app) != app {
+                continue;
+            }
+            let specificity = match rule.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(pattern) => {
+                    if url.is_some_and(|active| url_matches(pattern, active)) {
+                        1 + pattern.len()
+                    } else {
+                        continue;
+                    }
+                }
+                None => 0,
+            };
+            if best.is_none_or(|(score, _)| specificity > score) {
+                best = Some((specificity, rule.network.as_str()));
+            }
+        }
+        best.map(|(_, network)| network)
     }
+
+    /// True if there is already a rule for this app without a URL filter.
+    pub fn has_generic_rule(&self, app: &str) -> bool {
+        let app = without_versions(app);
+        self.rules.iter().any(|rule| {
+            without_versions(&rule.app) == app
+                && rule.url.as_deref().map(str::trim).is_none_or(str::is_empty)
+        })
+    }
+}
+
+/// True when `path` points to a known web browser executable that supports URL rules.
+pub fn is_browser_path(path: &str) -> bool {
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
+    matches!(
+        file.as_str(),
+        "chrome.exe"
+            | "msedge.exe"
+            | "brave.exe"
+            | "firefox.exe"
+            | "opera.exe"
+            | "vivaldi.exe"
+            | "arc.exe"
+            | "chromium.exe"
+            | "zen.exe"
+            | "waterfox.exe"
+            | "thorium.exe"
+            | "floorp.exe"
+    )
+}
+
+/// Matches a user-configured host/URL pattern against a browser address-bar URL.
+///
+/// Patterns without `/` match against the URL's host (so searching for a staging
+/// hostname on a search engine does not accidentally trigger a Wi-Fi switch).
+/// Patterns with `/` match against the normalized `host/path`.
+pub fn url_matches(pattern: &str, active_url: &str) -> bool {
+    let pat = normalize_url(pattern).to_ascii_lowercase();
+    let url = normalize_url(active_url).to_ascii_lowercase();
+    if pat.is_empty() || url.is_empty() {
+        return false;
+    }
+    let host = url.split(['/', '?', '#']).next().unwrap_or("");
+    if let Some(suffix) = pat.strip_prefix("*.") {
+        return host == suffix || host.ends_with(&format!(".{suffix}"));
+    }
+    if pat.contains('/') {
+        url.starts_with(&pat) || url.contains(&pat)
+    } else {
+        host.contains(&pat)
+    }
+}
+
+fn normalize_url(raw: &str) -> &str {
+    let s = raw.trim();
+    let s = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .or_else(|| s.strip_prefix("HTTPS://"))
+        .or_else(|| s.strip_prefix("HTTP://"))
+        .unwrap_or(s);
+    let s = s.strip_prefix("www.").or_else(|| s.strip_prefix("WWW.")).unwrap_or(s);
+    s.trim_end_matches('/')
 }
 
 /// Lowercases a path and replaces each run of digits and dots with `#`.
 ///
 /// Many apps have their version in the path (`app-1.0.9\Discord.exe`), so an
 /// exact comparison would break the rule on every update.
-fn without_versions(path: &str) -> String {
+pub fn without_versions(path: &str) -> String {
     let mut result = String::with_capacity(path.len());
     let mut chars = path.chars().peekable();
     while let Some(c) = chars.next() {
@@ -107,7 +194,7 @@ mod tests {
 
     fn config(app: &str) -> Config {
         Config {
-            rules: vec![Rule { app: app.into(), network: "Office".into() }],
+            rules: vec![Rule { app: app.into(), network: "Office".into(), url: None }],
             ..Config::default()
         }
     }
@@ -115,15 +202,63 @@ mod tests {
     #[test]
     fn matches_regardless_of_case() {
         let config = config(r"C:\Apps\Mail.exe");
-        assert_eq!(config.network_for(r"c:\apps\MAIL.EXE"), Some("Office"));
-        assert_eq!(config.network_for(r"C:\Other\Mail.exe"), None);
+        assert_eq!(config.network_for(r"c:\apps\MAIL.EXE", None), Some("Office"));
+        assert_eq!(config.network_for(r"C:\Other\Mail.exe", None), None);
     }
 
     #[test]
     fn still_matches_after_an_update() {
         let config = config(r"C:\Discord\app-1.0.9\Discord.exe");
-        assert_eq!(config.network_for(r"C:\Discord\app-1.0.10\Discord.exe"), Some("Office"));
-        assert_eq!(config.network_for(r"C:\Discord\app-1.0.9\Update.exe"), None);
+        assert_eq!(config.network_for(r"C:\Discord\app-1.0.10\Discord.exe", None), Some("Office"));
+        assert_eq!(config.network_for(r"C:\Discord\app-1.0.9\Update.exe", None), None);
+    }
+
+    #[test]
+    fn browser_url_rules_override_fallback_by_specificity() {
+        let config = Config {
+            rules: vec![
+                Rule {
+                    app: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+                    network: "Home".into(),
+                    url: None,
+                },
+                Rule {
+                    app: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+                    network: "StagingVPN".into(),
+                    url: Some("staging-portal".into()),
+                },
+                Rule {
+                    app: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+                    network: "AdminNet".into(),
+                    url: Some("staging-portal.example.com/admin".into()),
+                },
+            ],
+            ..Config::default()
+        };
+        let chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        assert_eq!(
+            config.network_for(chrome, Some("https://staging-portal.example.com/home")),
+            Some("StagingVPN")
+        );
+        assert_eq!(
+            config.network_for(chrome, Some("https://staging-portal.example.com/admin/users")),
+            Some("AdminNet")
+        );
+        assert_eq!(
+            config.network_for(chrome, Some("https://google.com/search?q=staging-portal")),
+            Some("Home")
+        );
+        assert_eq!(config.network_for(chrome, None), Some("Home"));
+    }
+
+    #[test]
+    fn wildcard_and_browser_detection_work() {
+        assert!(url_matches("*.internal.example", "https://api.internal.example/v1"));
+        assert!(url_matches("*.internal.example", "internal.example"));
+        assert!(!url_matches("*.internal.example", "notinternal.example"));
+        assert!(is_browser_path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+        assert!(is_browser_path(r"C:\Program Files\Mozilla Firefox\firefox.exe"));
+        assert!(!is_browser_path(r"C:\Users\me\AppData\Local\Programs\Zed\Zed.exe"));
     }
 
     #[test]
