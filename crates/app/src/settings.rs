@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     App, Bounds, Context, Div, ElementId, FocusHandle, FontWeight, KeyBinding, KeyDownEvent,
-    PathPromptOptions, QuitMode, Role, SharedString, Stateful, TitlebarOptions, Toggled, Window,
-    WindowBounds, WindowOptions, actions, anchored, deferred, div, prelude::*, px, size,
+    PathPromptOptions, Pixels, QuitMode, Role, SharedString, Size, Stateful, TitlebarOptions,
+    Toggled, Window, WindowBounds, WindowOptions, actions, anchored, deferred, div, point,
+    prelude::*, px, size,
 };
 use switcheroo_core::{
     Appearance, Config, MAX_CHECK_SECONDS, MIN_CHECK_SECONDS, RecentApps, Rule, is_browser_path,
@@ -20,6 +21,35 @@ actions!(settings, [FocusNext, FocusPrevious, CloseMenu]);
 
 const INTERVALS: [(u64, &str); 4] = [(15, "15 s"), (30, "30 s"), (60, "1 min"), (300, "5 min")];
 
+/// Fit the settings window comfortably inside the primary display's usable work area,
+/// reserving room for the Windows titlebar/frame (which GPUI expands outward from client bounds)
+/// and taskbar across different screen sizes and DPI scales.
+fn fitted_window_bounds(
+    preferred_w: f32,
+    preferred_h: f32,
+    min_w: f32,
+    min_h: f32,
+    cx: &App,
+) -> (Bounds<Pixels>, Size<Pixels>) {
+    let Some(display) = cx.primary_display() else {
+        let w = preferred_w.max(min_w);
+        let h = preferred_h.max(min_h);
+        return (Bounds::centered(None, size(px(w), px(h)), cx), size(px(min_w), px(min_h)));
+    };
+    let visible = display.visible_bounds();
+    let vw = f32::from(visible.size.width);
+    let vh = f32::from(visible.size.height);
+    let max_w = (vw - 48.).min(vw * 0.88).max(360.);
+    let max_h = (vh - 96.).min(vh * 0.84).max(280.);
+    let eff_min_w = min_w.min(max_w);
+    let eff_min_h = min_h.min(max_h);
+    let w = preferred_w.clamp(eff_min_w, max_w);
+    let h = preferred_h.clamp(eff_min_h, max_h);
+    let x = f32::from(visible.origin.x) + ((vw - w) * 0.5).max(16.);
+    let y = f32::from(visible.origin.y) + ((vh - h) * 0.5).max(40.);
+    (Bounds::new(point(px(x), px(y)), size(px(w), px(h))), size(px(eff_min_w), px(eff_min_h)))
+}
+
 pub fn run() {
     if !shell::claim_settings_window() {
         return;
@@ -30,10 +60,10 @@ pub fn run() {
             KeyBinding::new("shift-tab", FocusPrevious, None),
             KeyBinding::new("escape", CloseMenu, None),
         ]);
-        let bounds = Bounds::centered(None, size(px(640.), px(680.)), cx);
+        let (bounds, min_size) = fitted_window_bounds(620., 600., 480., 380., cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(540.), px(440.))),
+            window_min_size: Some(min_size),
             titlebar: Some(TitlebarOptions {
                 title: Some(shell::SETTINGS_TITLE.into()),
                 ..Default::default()
