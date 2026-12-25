@@ -3,5 +3,5 @@
 pub mod config;
 pub mod engine;
 
-pub use config::{Config, Rule};
+pub use config::{Appearance, Config, Rule};
 pub use engine::{Engine, Event, Network, Reason};

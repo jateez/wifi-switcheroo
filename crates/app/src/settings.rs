@@ -7,7 +7,7 @@ use gpui::{
     QuitMode, Role, SharedString, Stateful, TitlebarOptions, Toggled, Window, WindowBounds,
     WindowOptions, actions, anchored, deferred, div, prelude::*, px, size,
 };
-use switcheroo_core::{Config, Rule};
+use switcheroo_core::{Appearance, Config, Rule};
 use switcheroo_platform::wifi::Wifi;
 use switcheroo_platform::{WifiError, apps, shell, system};
 
@@ -27,10 +27,10 @@ pub fn run() {
             KeyBinding::new("shift-tab", FocusPrevious, None),
             KeyBinding::new("escape", CloseMenu, None),
         ]);
-        let bounds = Bounds::centered(None, size(px(600.), px(640.)), cx);
+        let bounds = Bounds::centered(None, size(px(640.), px(680.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(520.), px(420.))),
+            window_min_size: Some(size(px(540.), px(440.))),
             titlebar: Some(TitlebarOptions {
                 title: Some(shell::SETTINGS_TITLE.into()),
                 ..Default::default()
@@ -199,15 +199,35 @@ impl Settings {
     }
 
     fn app_menu(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let items = self.open_apps.iter().enumerate().map(|(i, (name, path))| {
-            let path = path.clone();
-            menu_item(("app", i), theme)
-                .child(div().truncate().child(name.clone()))
-                .on_click(cx.listener(move |this, _, _, cx| this.add_app(&path, cx)))
-        });
-        let items: Vec<_> = items.collect();
-        popup(px(280.), theme)
-            .child(caption("Open apps", theme))
+        let items: Vec<_> = self
+            .open_apps
+            .iter()
+            .enumerate()
+            .map(|(i, (name, path))| {
+                let path = path.clone();
+                let added = self.config.network_for(&path.to_string_lossy()).is_some();
+                menu_item(("app", i), theme)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when(added, |d| d.text_color(theme.muted))
+                            .child(name.clone()),
+                    )
+                    .when(added, |item| {
+                        item.child(badge("Added", theme.subtle, theme.divider, theme.muted))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !added {
+                            this.add_app(&path, cx);
+                        }
+                    }))
+            })
+            .collect();
+        let empty = items.is_empty();
+        popup(px(292.), theme)
+            .child(caption("OPEN APPS", theme))
             .child(
                 div()
                     .id("open-apps")
@@ -215,11 +235,22 @@ impl Settings {
                     .flex_col()
                     .max_h(px(280.))
                     .overflow_y_scroll()
+                    .when(empty, |list| {
+                        list.child(
+                            div()
+                                .px_2()
+                                .py_2()
+                                .text_xs()
+                                .text_color(theme.muted)
+                                .child("No open apps found"),
+                        )
+                    })
                     .children(items),
             )
-            .child(div().my_1().h(px(1.)).bg(theme.border))
+            .child(div().my_1().h(px(1.)).bg(theme.divider))
             .child(
                 menu_item("browse", theme)
+                    .font_weight(FontWeight::MEDIUM)
                     .child("Browse for a program...")
                     .on_click(cx.listener(|this, _, _, cx| this.browse(cx))),
             )
@@ -231,30 +262,119 @@ impl Settings {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let items = self.networks.iter().enumerate().map(|(i, network)| {
-            let chosen = network.clone();
-            let connected = self.connected.as_ref() == Some(network);
-            menu_item(("network", i), theme)
-                .child(div().flex_1().truncate().child(network.clone()))
-                .when(connected, |item| {
-                    item.child(div().text_xs().text_color(theme.muted).child("Connected"))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(rule) = this.config.rules.get_mut(index) {
-                        rule.network = chosen.clone();
-                        this.save(cx);
-                    }
-                }))
-        });
-        let items: Vec<_> = items.collect();
-        popup(px(240.), theme).child(
+        let items: Vec<_> = self
+            .networks
+            .iter()
+            .enumerate()
+            .map(|(i, network)| {
+                let chosen = network.clone();
+                let connected = self.connected.as_ref() == Some(network);
+                menu_item(("network", i), theme)
+                    .child(div().flex_1().min_w_0().truncate().child(network.clone()))
+                    .when(connected, |item| {
+                        item.child(badge("Live", theme.success_bg, theme.success, theme.success))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(rule) = this.config.rules.get_mut(index) {
+                            rule.network = chosen.clone();
+                            this.save(cx);
+                        }
+                    }))
+            })
+            .collect();
+        let empty = items.is_empty();
+        popup(px(250.), theme).child(caption("SAVED NETWORKS", theme)).child(
             div()
                 .id("saved-networks")
                 .flex()
                 .flex_col()
                 .max_h(px(280.))
                 .overflow_y_scroll()
+                .when(empty, |list| {
+                    list.child(
+                        div()
+                            .px_2()
+                            .py_2()
+                            .text_xs()
+                            .text_color(theme.muted)
+                            .child("No saved Wi-Fi networks"),
+                    )
+                })
                 .children(items),
+        )
+    }
+
+    fn header(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().text_lg().font_weight(FontWeight::BOLD).child("Wi-Fi Switcheroo"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted)
+                            .child("Automatic Wi-Fi switching per foreground app."),
+                    ),
+            )
+            .child(button("refresh", theme).child("Refresh").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.reload();
+                    cx.notify();
+                },
+            )))
+    }
+
+    fn status_bar(&self, theme: Theme) -> impl IntoElement + use<> {
+        let (pill_label, pill_bg, pill_border, pill_fg, ssid) = match &self.connected {
+            Some(name) => {
+                ("CONNECTED", theme.success_bg, theme.success, theme.success, name.as_str())
+            }
+            None => ("OFFLINE", theme.subtle, theme.divider, theme.muted, "No active Wi-Fi"),
+        };
+        let saved = format!(
+            "{} saved profile{}",
+            self.networks.len(),
+            if self.networks.len() == 1 { "" } else { "s" }
+        );
+        card(theme).child(
+            row(theme, true)
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(pill_border)
+                        .bg(pill_bg)
+                        .child(div().size(px(7.)).rounded_full().bg(pill_fg))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pill_fg)
+                                .child(pill_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(ssid.to_owned()),
+                )
+                .child(badge(saved, theme.subtle, theme.divider, theme.muted)),
         )
     }
 
@@ -266,29 +386,80 @@ impl Settings {
     ) -> impl IntoElement + use<> {
         let rule = &self.config.rules[index];
         let name = self.names.get(index).cloned().unwrap_or_default();
+        let initial: String = name
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .map(|c| c.to_ascii_uppercase().to_string())
+            .unwrap_or_else(|| "A".to_owned());
+        let is_live = self.connected.as_deref() == Some(rule.network.as_str());
+        let missing =
+            !self.networks.is_empty() && !self.networks.iter().any(|n| n == &rule.network);
         let menu = (self.menu == Some(Menu::Network(index)))
             .then(|| floating(self.network_menu(index, theme, cx)));
         row(theme, index == 0)
             .child(
                 div()
+                    .size(px(32.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.subtle)
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .child(initial),
+            )
+            .child(
+                div()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().font_weight(FontWeight::MEDIUM).child(name.clone()))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
                     .child(
                         div().truncate().text_xs().text_color(theme.muted).child(rule.app.clone()),
-                    ),
+                    )
+                    .when(missing, |col| {
+                        col.child(div().pt(px(2.)).flex().child(badge(
+                            "Profile missing in Windows",
+                            theme.warning_bg,
+                            theme.warning,
+                            theme.warning,
+                        )))
+                    }),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .w(px(180.))
+                    .w(px(184.))
                     .child(
                         button(("choose-network", index), theme)
                             .justify_between()
                             .gap_2()
                             .aria_label(format!("Network for {name}: {}", rule.network))
-                            .child(div().truncate().child(rule.network.clone()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .when(is_live, |d| {
+                                        d.child(
+                                            div()
+                                                .size(px(7.))
+                                                .flex_none()
+                                                .rounded_full()
+                                                .bg(theme.success),
+                                        )
+                                    })
+                                    .child(div().truncate().child(rule.network.clone())),
+                            )
                             .child(div().text_xs().text_color(theme.muted).child("\u{25BE}"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_menu(Menu::Network(index), cx)
@@ -297,9 +468,14 @@ impl Settings {
                     .children(menu),
             )
             .child(
-                button(("remove", index), theme)
+                plain_button(("remove", index), theme)
                     .aria_label(format!("Remove the rule for {name}"))
+                    .border_color(theme.divider)
+                    .bg(theme.card)
                     .text_color(theme.muted)
+                    .hover(move |style| {
+                        style.border_color(theme.error).bg(theme.error_bg).text_color(theme.error)
+                    })
                     .child("Remove")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if index < this.config.rules.len() {
@@ -311,8 +487,8 @@ impl Settings {
     }
 
     fn rules(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let rows: Vec<_> =
-            (0..self.config.rules.len()).map(|i| self.rule_row(i, theme, cx)).collect();
+        let count = self.config.rules.len();
+        let rows: Vec<_> = (0..count).map(|i| self.rule_row(i, theme, cx)).collect();
         let empty = rows.is_empty();
         let menu = (self.menu == Some(Menu::Apps)).then(|| floating(self.app_menu(theme, cx)));
         div()
@@ -325,17 +501,40 @@ impl Settings {
                     .items_end()
                     .justify_between()
                     .gap_4()
-                    .child(heading(
-                        "App rules",
-                        "When you use one of these apps, switch to its network.",
-                        theme,
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("App rules"),
+                                    )
+                                    .child(badge(
+                                        count.to_string(),
+                                        theme.subtle,
+                                        theme.border,
+                                        theme.text,
+                                    )),
+                            )
+                            .child(caption_text(
+                                "Switch automatically when one of these apps stays in front.",
+                                theme,
+                            )),
+                    )
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .flex_none()
-                            .child(highlighted_button("add", theme).child("Add app").on_click(
+                            .child(highlighted_button("add", theme).child("+ Add app").on_click(
                                 cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Apps, cx)),
                             ))
                             .children(menu),
@@ -344,11 +543,28 @@ impl Settings {
             .child(card(theme).children(rows).when(empty, |card| {
                 card.child(
                     div()
+                        .m_3()
                         .py_8()
+                        .px_4()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_dashed()
+                        .border_color(theme.divider)
                         .flex()
-                        .justify_center()
-                        .text_color(theme.muted)
-                        .child("No rules yet. Add an app to get started."),
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child("No app rules yet"),
+                        )
+                        .child(
+                            div().text_xs().text_color(theme.muted).child(
+                                "Click \"+ Add app\" to pair a program with a Wi-Fi profile.",
+                            ),
+                        ),
                 )
             }))
     }
@@ -358,13 +574,26 @@ impl Settings {
         let intervals = INTERVALS.map(|(seconds, label)| {
             let selected = self.config.check_every_seconds == seconds;
             let id = ("interval", seconds as usize);
-            if selected { highlighted_button(id, theme) } else { button(id, theme) }
-                .aria_selected(selected)
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.config.check_every_seconds = seconds;
+            segment(id, label, selected, theme).on_click(cx.listener(move |this, _, _, cx| {
+                this.config.check_every_seconds = seconds;
+                this.save(cx);
+            }))
+        });
+        let appearances = [
+            (Appearance::System, "System"),
+            (Appearance::Light, "Light"),
+            (Appearance::Dark, "Dark"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (mode, label))| {
+            let selected = self.config.appearance == mode;
+            segment(("appearance", i), label, selected, theme).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.config.appearance = mode;
                     this.save(cx);
-                }))
+                },
+            ))
         });
         div().flex().flex_col().gap_3().child(heading("General", "", theme)).child(
             card(theme)
@@ -386,12 +615,28 @@ impl Settings {
                     card.child(
                         row(theme, false)
                             .child(setting("Check every", "", theme))
-                            .child(div().flex().gap_1().children(intervals)),
+                            .child(segmented_group(theme).children(intervals)),
                     )
                 })
                 .child(
-                    row(theme, false).child(setting("Start with Windows", "", theme)).child(
-                        switch("autostart", "Start with Windows", self.starts_with_system, theme)
+                    row(theme, false)
+                        .child(setting("Appearance", "Override system light or dark theme.", theme))
+                        .child(segmented_group(theme).children(appearances)),
+                )
+                .child(
+                    row(theme, false)
+                        .child(setting(
+                            "Start with Windows",
+                            "Launch quietly in the system tray at sign-in.",
+                            theme,
+                        ))
+                        .child(
+                            switch(
+                                "autostart",
+                                "Start with Windows",
+                                self.starts_with_system,
+                                theme,
+                            )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let wanted = !this.starts_with_system;
                                 if let Err(error) = system::set_starts_with_system(wanted) {
@@ -402,7 +647,7 @@ impl Settings {
                                 this.starts_with_system = system::starts_with_system();
                                 cx.notify();
                             })),
-                    ),
+                        ),
                 ),
         )
     }
@@ -410,7 +655,7 @@ impl Settings {
 
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(window.appearance());
+        let theme = Theme::of(self.config.appearance, window.appearance());
         let location_off = self.problem.as_ref().is_some_and(|p| p.starts_with("Turn on location"));
         div()
             .track_focus(&self.focus)
@@ -434,19 +679,37 @@ impl Render for Settings {
                     .p_6()
                     .flex()
                     .flex_col()
-                    .gap_6()
+                    .gap_5()
+                    .child(self.header(theme, cx))
+                    .child(self.status_bar(theme))
                     .children(self.problem.clone().map(|problem| {
-                        card(theme).child(
-                            row(theme, true)
-                                .child(div().flex_1().text_color(theme.error).child(problem))
-                                .when(location_off, |row| {
-                                    row.child(
-                                        button("location", theme)
-                                            .child("Open settings")
-                                            .on_click(|_, _, _| system::open_location_settings()),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(theme.error)
+                            .bg(theme.error_bg)
+                            .shadow(theme.colored_shadow(theme.error, 3.))
+                            .child(
+                                row(theme, true)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.error)
+                                            .child(problem),
                                     )
-                                }),
-                        )
+                                    .when(location_off, |row| {
+                                        row.child(
+                                            button("location", theme)
+                                                .child("Open settings")
+                                                .on_click(|_, _, _| {
+                                                    system::open_location_settings()
+                                                }),
+                                        )
+                                    }),
+                            )
                     }))
                     .child(self.rules(theme, cx))
                     .child(self.general(theme, cx)),
@@ -472,6 +735,9 @@ impl Render for Settings {
 
 fn heading(title: &'static str, detail: &'static str, theme: Theme) -> Div {
     div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
         .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(title))
         .when(!detail.is_empty(), |div| div.child(caption_text(detail, theme)))
 }
@@ -480,7 +746,10 @@ fn setting(title: &'static str, detail: &'static str, theme: Theme) -> Div {
     div()
         .flex_1()
         .min_w_0()
-        .child(title)
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(div().font_weight(FontWeight::MEDIUM).child(title))
         .when(!detail.is_empty(), |div| div.child(caption_text(detail, theme)))
 }
 
@@ -489,11 +758,44 @@ fn caption_text(text: &'static str, theme: Theme) -> Div {
 }
 
 fn caption(text: &'static str, theme: Theme) -> Div {
-    caption_text(text, theme).px_2().py_1()
+    div()
+        .px_2()
+        .py_1()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.muted)
+        .child(text)
+}
+
+fn badge(
+    label: impl Into<SharedString>,
+    bg: gpui::Rgba,
+    border: gpui::Rgba,
+    fg: gpui::Rgba,
+) -> Div {
+    div()
+        .flex_none()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .child(label.into())
 }
 
 fn card(theme: Theme) -> Div {
-    div().flex().flex_col().rounded_lg().border_1().border_color(theme.border).bg(theme.card)
+    div()
+        .flex()
+        .flex_col()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.card)
+        .shadow(theme.hard_shadow(3.))
 }
 
 fn row(theme: Theme, first: bool) -> Div {
@@ -503,21 +805,65 @@ fn row(theme: Theme, first: bool) -> Div {
         .gap_3()
         .px_4()
         .py_3()
-        .when(!first, |row| row.border_t_1().border_color(theme.border))
+        .when(!first, |row| row.border_t_1().border_color(theme.divider))
+}
+
+fn segmented_group(theme: Theme) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(2.))
+        .p(px(3.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.subtle)
+}
+
+fn segment(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    selected: bool,
+    theme: Theme,
+) -> Stateful<Div> {
+    let base = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_selected(selected)
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .h(px(26.))
+        .px(px(10.))
+        .rounded(px(4.))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .focus_visible(move |style| style.border_1().border_color(theme.text))
+        .child(label);
+    if selected {
+        base.bg(theme.accent).text_color(theme.on_accent)
+    } else {
+        base.text_color(theme.muted)
+            .hover(move |style| style.bg(theme.hover).text_color(theme.text))
+    }
 }
 
 fn button(id: impl Into<ElementId>, theme: Theme) -> Stateful<Div> {
     plain_button(id, theme)
         .border_color(theme.border)
         .bg(theme.card)
+        .shadow(theme.hard_shadow(2.))
         .hover(move |style| style.bg(theme.hover))
 }
 
 fn highlighted_button(id: impl Into<ElementId>, theme: Theme) -> Stateful<Div> {
     plain_button(id, theme)
-        .border_color(theme.accent)
+        .border_color(theme.border)
         .bg(theme.accent)
         .text_color(theme.on_accent)
+        .shadow(theme.hard_shadow(2.))
         .hover(move |style| style.bg(theme.accent_hover))
 }
 
@@ -530,8 +876,9 @@ fn plain_button(id: impl Into<ElementId>, theme: Theme) -> Stateful<Div> {
         .items_center()
         .h(px(32.))
         .px_3()
-        .rounded_md()
+        .rounded(px(5.))
         .border_1()
+        .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
         .focus_visible(move |style| style.border_color(theme.text))
 }
@@ -546,20 +893,29 @@ fn switch(id: &'static str, label: &'static str, on: bool, theme: Theme) -> Stat
         .flex_none()
         .flex()
         .items_center()
-        .w(px(40.))
-        .h(px(22.))
+        .w(px(42.))
+        .h(px(24.))
         .px(px(3.))
-        .rounded_full()
+        .rounded(px(5.))
         .border_1()
-        .border_color(if on { theme.accent } else { theme.switch_off })
+        .border_color(theme.border)
         .cursor_pointer()
         .focus_visible(move |style| style.border_color(theme.text))
-        .map(|track| if on { track.justify_end().bg(theme.accent) } else { track.justify_start() })
-        .child(div().size(px(14.)).rounded_full().bg(if on {
-            theme.on_accent
-        } else {
-            theme.switch_off
-        }))
+        .map(|track| {
+            if on {
+                track.justify_end().bg(theme.accent)
+            } else {
+                track.justify_start().bg(theme.switch_off)
+            }
+        })
+        .child(
+            div()
+                .size(px(16.))
+                .rounded(px(3.))
+                .border_1()
+                .border_color(if on { theme.accent } else { theme.border })
+                .bg(if on { theme.on_accent } else { theme.card }),
+        )
 }
 
 fn popup(width: gpui::Pixels, theme: Theme) -> Div {
@@ -569,12 +925,12 @@ fn popup(width: gpui::Pixels, theme: Theme) -> Div {
         .p_1()
         .flex()
         .flex_col()
-        .rounded_lg()
+        .rounded(px(6.))
         .border_1()
         .border_color(theme.border)
         .bg(theme.card)
         .text_color(theme.text)
-        .shadow_lg()
+        .shadow(theme.hard_shadow(4.))
         .occlude()
 }
 
@@ -589,7 +945,7 @@ fn menu_item(id: impl Into<ElementId>, theme: Theme) -> Stateful<Div> {
         .gap_2()
         .h(px(32.))
         .px_2()
-        .rounded_md()
+        .rounded(px(4.))
         .cursor_pointer()
         .hover(move |style| style.bg(theme.hover))
         .focus_visible(move |style| style.bg(theme.hover))

@@ -8,12 +8,22 @@ use serde::{Deserialize, Serialize};
 
 const MIN_CHECK_SECONDS: u64 = 5;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// Keep checking the network while a paired app stays in front.
     pub periodic_check: bool,
     pub check_every_seconds: u64,
+    pub appearance: Appearance,
     #[serde(rename = "rule")]
     pub rules: Vec<Rule>,
 }
@@ -29,7 +39,12 @@ pub struct Rule {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { periodic_check: true, check_every_seconds: 30, rules: Vec::new() }
+        Self {
+            periodic_check: true,
+            check_every_seconds: 30,
+            appearance: Appearance::System,
+            rules: Vec::new(),
+        }
     }
 }
 
@@ -117,7 +132,11 @@ mod tests {
         let path = folder.join("config.toml");
         assert_eq!(Config::load(&path).unwrap(), Config::default());
 
-        let saved = Config { periodic_check: false, ..config(r"C:\Apps\Mail.exe") };
+        let saved = Config {
+            periodic_check: false,
+            appearance: Appearance::Dark,
+            ..config(r"C:\Apps\Mail.exe")
+        };
         saved.save(&path).unwrap();
         saved.save(&path).unwrap(); // overwriting works too
         assert_eq!(Config::load(&path).unwrap(), saved);
@@ -126,6 +145,7 @@ mod tests {
         let partial = Config::load(&path).unwrap();
         assert!(partial.periodic_check);
         assert_eq!(partial.check_every_seconds, 60);
+        assert_eq!(partial.appearance, Appearance::System);
 
         fs::write(&path, "not toml at all").unwrap();
         assert!(Config::load(&path).is_err());

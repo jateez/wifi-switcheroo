@@ -15,7 +15,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_RESPECT_QUIET_TIME, NIIF_WARNING, NIM_ADD,
     NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -272,14 +272,21 @@ pub fn run<H: Handler + 'static>(
 
         shell.add_icon();
         // Restoring a minimized window does not count as a foreground change.
-        for event in [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND] {
-            SetWinEventHook(event, event, None, Some(app_hook), 0, 0, WINEVENT_OUTOFCONTEXT);
-        }
+        let hooks: Vec<HWINEVENTHOOK> = [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND]
+            .into_iter()
+            .map(|event| {
+                SetWinEventHook(event, event, None, Some(app_hook), 0, 0, WINEVENT_OUTOFCONTEXT)
+            })
+            .filter(|h| !h.is_invalid())
+            .collect();
         shell.check_app();
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             DispatchMessageW(&message);
+        }
+        for hook in hooks {
+            let _ = UnhookWinEvent(hook);
         }
         drop(state);
     }

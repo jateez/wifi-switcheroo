@@ -186,6 +186,9 @@ impl Wifi {
 
 /// Called by Windows on a thread of its own, so it only passes the news on.
 unsafe extern "system" fn network_event(event: *mut L2_NOTIFICATION_DATA, window: *mut c_void) {
+    if event.is_null() {
+        return;
+    }
     const RELEVANT: [WLAN_NOTIFICATION_ACM; 5] = [
         wlan_notification_acm_connection_complete,
         wlan_notification_acm_connection_attempt_fail,

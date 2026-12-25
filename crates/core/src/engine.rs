@@ -279,6 +279,7 @@ mod tests {
             periodic_check,
             check_every_seconds: 30,
             rules: vec![rule("mail", "Office"), rule("chat", "Office"), rule("game", "Home")],
+            ..Config::default()
         })
     }
 
