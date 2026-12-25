@@ -1,12 +1,23 @@
-# Runs manually (`workflow_dispatch`) or on version tags (`v*.*.*`) so routine
-# branch pushes never consume monthly GitHub Actions quota.
+# Unified CI/CD:
+# - PRs & pushes to `release` / `main`: format, clippy, and test (docs-only skipped).
+# - Pushes to `release` (or manual dispatch): also builds & updates `v<version>-rc`.
+# - Version tag `v*.*.*` on `main`: verifies tag matches `Cargo.toml` and `main`,
+#   builds exe + installer + SHA-256, and publishes the final stable release.
 name: CI/CD
 
 on:
   push:
+    branches: [release, main]
     tags:
       - "v*.*.*"
       - "!*-*"
+  pull_request:
+    branches: [release, main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".gitignore"
   workflow_dispatch:
 
 permissions:
@@ -35,8 +46,57 @@ jobs:
             exit 1
           fi
 
+  gate:
+    name: Check changes & tag eligibility
+    runs-on: ubuntu-latest
+    outputs:
+      run_ci: ${{ steps.check.outputs.run_ci }}
+      run_release: ${{ steps.check.outputs.run_release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Decide jobs
+        id: check
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+              echo "::error::Release tag $GITHUB_REF_NAME must point to a commit on main."
+              exit 1
+            }
+            echo "run_ci=true" >> "$GITHUB_OUTPUT"
+            echo "run_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "run_ci=true" >> "$GITHUB_OUTPUT"
+            echo "run_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            echo "run_ci=true" >> "$GITHUB_OUTPUT"
+            echo "run_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          before="${{ github.event.before }}"
+          code_changed=true
+          if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ]; then
+            if ! git diff --name-only "$before" "$GITHUB_SHA" | grep -qvE '(^docs/|\.md$|^LICENSE$|^\.gitignore$)'; then
+              code_changed=false
+            fi
+          fi
+          echo "run_ci=$code_changed" >> "$GITHUB_OUTPUT"
+          if [ "$code_changed" = "true" ] && [ "$GITHUB_REF_NAME" = "release" ]; then
+            echo "run_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_release=false" >> "$GITHUB_OUTPUT"
+          fi
+
   check:
     name: Format, lint and test
+    needs: gate
+    if: needs.gate.outputs.run_ci == 'true'
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -55,7 +115,8 @@ jobs:
 
   build:
     name: Build
-    needs: check
+    needs: [gate, check]
+    if: needs.gate.outputs.run_release == 'true'
     runs-on: windows-latest
     timeout-minutes: 45
     outputs:
@@ -67,11 +128,15 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Read the version
+      - name: Read & verify version
         id: version
         run: |
           $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
           $version = ($metadata.packages | Where-Object name -eq 'wifi-switcheroo').version
+          if ("${{ github.ref_type }}" -eq "tag" -and "v$version" -ne "${{ github.ref_name }}") {
+            Write-Error "Tag ${{ github.ref_name }} does not match Cargo.toml version $version"
+            exit 1
+          }
           "version=$version" >> $env:GITHUB_OUTPUT
       - name: Build
         env:
@@ -120,21 +185,22 @@ jobs:
         with:
           name: wifi-switcheroo
           path: dist
-      - name: Create the GitHub release
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
-          if [ "$GITHUB_REF_TYPE" = "tag" ] || [ "$GITHUB_REF_NAME" = "main" ]; then
-            tag="v$VERSION"
-            kind=(--latest)
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            gh release create "$GITHUB_REF_NAME" dist/* --title "Wi-Fi Switcheroo $GITHUB_REF_NAME" --generate-notes --verify-tag --latest
           else
-            tag="v$VERSION-rc.$GITHUB_RUN_NUMBER"
-            kind=(--prerelease)
+            tag="v$VERSION-rc"
+            sha="${GITHUB_SHA::7}"
+            title="Wi-Fi Switcheroo v$VERSION RC ($sha)"
+            if gh release view "$tag" >/dev/null 2>&1; then
+              gh release upload "$tag" dist/* --clobber
+              gh release edit "$tag" --title "$title" --target "$GITHUB_SHA" --prerelease
+            else
+              gh release create "$tag" dist/* --title "$title" --target "$GITHUB_SHA" --prerelease --generate-notes
+            fi
           fi
-          if gh release view "$tag" > /dev/null 2>&1; then
-            echo "::warning::$tag already exists, so nothing was published. Raise the version in Cargo.toml to publish a new one."
-            exit 0
-          fi
-          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "$tag" --generate-notes "${kind[@]}"
