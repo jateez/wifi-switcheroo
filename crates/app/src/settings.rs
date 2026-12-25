@@ -123,6 +123,7 @@ pub fn run() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Menu {
     Apps,
+    BrowserApps,
     Network { rule: usize, slot: usize },
     AddFallback(usize),
 }
@@ -150,6 +151,8 @@ struct Settings {
     interval_fresh: bool,
     /// Currently edited `(rule_index, draft_url)` for a browser rule.
     url_edit: Option<(usize, String)>,
+    /// True when `url_edit` is on a brand-new website rule so `Escape` cleanly removes it.
+    url_edit_is_new: bool,
     starts_with_system: bool,
     menu: Option<Menu>,
     problem: Option<SharedString>,
@@ -183,6 +186,7 @@ impl Settings {
             interval_input: Config::default().check_every_seconds.to_string(),
             interval_fresh: false,
             url_edit: None,
+            url_edit_is_new: false,
             starts_with_system: false,
             menu: None,
             problem: None,
@@ -210,6 +214,8 @@ impl Settings {
         }
         self.interval_input = self.config.check_every_seconds.to_string();
         self.interval_fresh = false;
+        self.url_edit = None;
+        self.url_edit_is_new = false;
         self.starts_with_system = system::starts_with_system();
         self.update_names();
     }
@@ -343,6 +349,9 @@ impl Settings {
             self.app_query.clear();
             self.refresh_apps(cx);
             window.focus(&self.search_focus, cx);
+        } else if self.menu == Some(Menu::BrowserApps) {
+            self.refresh_apps(cx);
+            window.focus(&self.focus, cx);
         } else {
             window.focus(&self.focus, cx);
         }
@@ -461,6 +470,18 @@ impl Settings {
                     }
                 }
             }
+            "v" if event.keystroke.modifiers.control => {
+                cx.stop_propagation();
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(text) = item.text()
+                {
+                    let cleaned: String = text.trim().chars().filter(|c| !c.is_control()).collect();
+                    if !cleaned.is_empty() {
+                        self.app_query.push_str(&cleaned);
+                        cx.notify();
+                    }
+                }
+            }
             _ if !event.keystroke.modifiers.control => {
                 if let Some(ch) = &event.keystroke.key_char
                     && !ch.is_empty()
@@ -501,15 +522,26 @@ impl Settings {
             })
     }
 
-    fn start_url_edit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_url_edit(
+        &mut self,
+        index: usize,
+        is_new: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.url_edit.is_some() {
+            self.commit_url_edit(cx);
+        }
         let existing = self.config.rules.get(index).and_then(|r| r.url.clone()).unwrap_or_default();
         self.url_edit = Some((index, existing));
+        self.url_edit_is_new = is_new;
         window.focus(&self.url_focus, cx);
         cx.notify();
     }
 
     fn commit_url_edit(&mut self, cx: &mut Context<Self>) {
         let Some((index, draft)) = self.url_edit.take() else { return };
+        self.url_edit_is_new = false;
         let cleaned = draft.trim();
         let next_url = (!cleaned.is_empty()).then(|| cleaned.to_owned());
         if let Some(rule) = self.config.rules.get_mut(index)
@@ -539,7 +571,16 @@ impl Settings {
             }
             "escape" => {
                 cx.stop_propagation();
-                self.url_edit = None;
+                let cancelled = self.url_edit.take();
+                let is_new = std::mem::take(&mut self.url_edit_is_new);
+                if is_new
+                    && let Some((index, _)) = cancelled
+                    && index < self.config.rules.len()
+                    && self.config.rules[index].url.is_none()
+                {
+                    self.config.rules.remove(index);
+                    self.save(cx);
+                }
                 window.focus(&self.focus, cx);
                 cx.notify();
             }
@@ -552,6 +593,23 @@ impl Settings {
                         draft.pop();
                     }
                     cx.notify();
+                }
+            }
+            "v" if event.keystroke.modifiers.control => {
+                cx.stop_propagation();
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(text) = item.text()
+                    && let Some((_, draft)) = &mut self.url_edit
+                {
+                    let cleaned: String = text
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control() && !c.is_whitespace())
+                        .collect();
+                    if !cleaned.is_empty() {
+                        draft.push_str(&cleaned);
+                        cx.notify();
+                    }
                 }
             }
             _ if !event.keystroke.modifiers.control => {
@@ -575,6 +633,9 @@ impl Settings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.url_edit.is_some() {
+            self.commit_url_edit(cx);
+        }
         let Some(existing) = self.config.rules.get(source_index).cloned() else { return };
         let network = self
             .networks
@@ -588,10 +649,32 @@ impl Settings {
             Rule { app: existing.app, network, fallbacks: Vec::new(), url: None },
         );
         self.save(cx);
-        self.start_url_edit(insert_at, window, cx);
+        self.start_url_edit(insert_at, true, window, cx);
     }
 
     fn add_app(&mut self, path: &Path, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.add_app_inner(path, false, window, cx);
+    }
+
+    fn add_website_rule(
+        &mut self,
+        path: &Path,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_app_inner(path, true, window, cx);
+    }
+
+    fn add_app_inner(
+        &mut self,
+        path: &Path,
+        prompt_url: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.url_edit.is_some() {
+            self.commit_url_edit(cx);
+        }
         self.menu = None;
         let app = path.to_string_lossy().into_owned();
         let browser = is_browser_path(&app);
@@ -606,10 +689,10 @@ impl Settings {
             self.request_icons([path.to_path_buf()], cx);
             self.save(cx);
             if browser
-                && already_has_generic
+                && (prompt_url || already_has_generic)
                 && let Some(window) = window
             {
-                self.start_url_edit(new_index, window, cx);
+                self.start_url_edit(new_index, true, window, cx);
             }
             return;
         } else {
@@ -618,7 +701,7 @@ impl Settings {
         cx.notify();
     }
 
-    fn browse(&mut self, cx: &mut Context<Self>) {
+    fn browse(&mut self, prompt_url: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         cx.notify();
         let chosen = cx.prompt_for_paths(PathPromptOptions {
@@ -627,11 +710,13 @@ impl Settings {
             multiple: false,
             prompt: None,
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = chosen.await
                 && let Some(path) = paths.first()
             {
-                let _ = this.update(cx, |this, cx| this.add_app(path, None, cx));
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.add_app_inner(path, prompt_url, Some(window), cx);
+                });
             }
         })
         .detach();
@@ -687,6 +772,9 @@ impl Settings {
             })
             .when(added && browser, |item| {
                 item.child(badge("+ URL rule", theme.subtle, theme.border, theme.text))
+            })
+            .when(!added && browser, |item| {
+                item.child(badge("URL rules", theme.subtle, theme.divider, theme.muted))
             })
             .when(!added && is_open, |item| {
                 item.child(badge("Open", theme.success_bg, theme.success, theme.success))
@@ -846,7 +934,113 @@ impl Settings {
                             div().text_xs().text_color(theme.muted).child(format!("{total} apps")),
                         )
                     })
-                    .on_click(cx.listener(|this, _, _, cx| this.browse(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.browse(false, window, cx))),
+            )
+    }
+
+    fn browser_menu(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut seen = HashSet::new();
+        let mut browsers: Vec<(AppEntry, bool)> = Vec::new();
+        for (entry, is_open) in self
+            .discovered
+            .open
+            .iter()
+            .map(|e| (e, true))
+            .chain(self.discovered.frequent.iter().map(|e| (e, false)))
+            .chain(self.discovered.installed.iter().map(|e| (e, false)))
+        {
+            if is_browser_path(&entry.path.to_string_lossy())
+                && seen.insert(icon_cache_key(&entry.path))
+            {
+                browsers.push((entry.clone(), is_open));
+            }
+        }
+        let rows: Vec<_> = browsers
+            .into_iter()
+            .enumerate()
+            .map(|(i, (entry, is_open))| {
+                let path = entry.path.clone();
+                let exe_name = entry
+                    .path
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                div()
+                    .id(("browser-pick", i))
+                    .role(Role::MenuItem)
+                    .tab_index(0)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py(px(6.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(theme.hover))
+                    .focus_visible(move |style| style.bg(theme.hover))
+                    .child(self.app_icon_box(&entry.path, &entry.name, true, false, theme))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div().truncate().font_weight(FontWeight::MEDIUM).child(entry.name),
+                            )
+                            .child(
+                                div().truncate().text_xs().text_color(theme.muted).child(exe_name),
+                            ),
+                    )
+                    .when(is_open, |item| {
+                        item.child(badge("Open", theme.success_bg, theme.success, theme.success))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.add_website_rule(&path, Some(window), cx);
+                    }))
+            })
+            .collect();
+        let empty = rows.is_empty();
+        popup(px(320.), theme)
+            .child(caption("PICK BROWSER FOR WEBSITE RULE", theme))
+            .child(
+                div()
+                    .px_2()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(theme.muted)
+                    .child("Switch Wi-Fi when visiting a specific domain or URL."),
+            )
+            .child(
+                div()
+                    .id("browser-suggestions")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .when(empty, |list| {
+                        list.child(
+                            div()
+                                .px_2()
+                                .py_3()
+                                .text_xs()
+                                .text_color(theme.muted)
+                                .child(if self.apps_loaded {
+                                    "No browsers detected yet. Use Browse below to pick chrome.exe, msedge.exe, firefox.exe, etc."
+                                } else {
+                                    "Scanning installed browsers..."
+                                }),
+                        )
+                    })
+                    .children(rows),
+            )
+            .child(div().my_1().h(px(1.)).bg(theme.divider))
+            .child(
+                menu_item("browse-browser", theme)
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Browse for browser .exe...")
+                    .on_click(cx.listener(|this, _, window, cx| this.browse(true, window, cx))),
             )
     }
 
@@ -939,6 +1133,8 @@ impl Settings {
             .child(button("refresh", theme).child("Refresh").on_click(cx.listener(
                 |this, _, _, cx| {
                     this.reload();
+                    this.refresh_apps(cx);
+                    this.request_rule_icons(cx);
                     cx.notify();
                 },
             )))
@@ -1209,7 +1405,7 @@ impl Settings {
                                 .truncate()
                                 .child(url_label)
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.start_url_edit(index, window, cx);
+                                    this.start_url_edit(index, false, window, cx);
                                 }))
                                 .into_any_element()
                         };
@@ -1323,6 +1519,14 @@ impl Settings {
                     })
                     .child("Remove")
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some((edit_idx, _)) = this.url_edit {
+                            if edit_idx == index {
+                                this.url_edit = None;
+                                this.url_edit_is_new = false;
+                            } else {
+                                this.commit_url_edit(cx);
+                            }
+                        }
                         if index < this.config.rules.len() {
                             this.config.rules.remove(index);
                             this.save(cx);
@@ -1342,6 +1546,8 @@ impl Settings {
         let empty = rows.is_empty();
         let menu =
             (self.menu == Some(Menu::Apps)).then(|| floating(self.app_menu(theme, window, cx)));
+        let browser_menu =
+            (self.menu == Some(Menu::BrowserApps)).then(|| floating(self.browser_menu(theme, cx)));
         div()
             .flex()
             .flex_col()
@@ -1349,9 +1555,10 @@ impl Settings {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_end()
                     .justify_between()
-                    .gap_4()
+                    .gap_3()
                     .child(
                         div()
                             .flex()
@@ -1366,7 +1573,7 @@ impl Settings {
                                         div()
                                             .text_base()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child("App rules"),
+                                            .child("App & website rules"),
                                     )
                                     .child(badge(
                                         count.to_string(),
@@ -1376,21 +1583,40 @@ impl Settings {
                                     )),
                             )
                             .child(caption_text(
-                                "Switch automatically when one of these apps stays in front.",
+                                "Switch automatically by foreground app or browser website URL.",
                                 theme,
                             )),
                     )
                     .child(
                         div()
                             .flex()
-                            .flex_col()
+                            .items_center()
+                            .gap_2()
                             .flex_none()
-                            .child(highlighted_button("add", theme).child("+ Add app").on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.toggle_menu(Menu::Apps, window, cx)
-                                }),
-                            ))
-                            .children(menu),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        button("add-website", theme)
+                                            .child("+ Website rule")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_menu(Menu::BrowserApps, window, cx)
+                                            })),
+                                    )
+                                    .children(browser_menu),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(highlighted_button("add", theme).child("+ Add app").on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.toggle_menu(Menu::Apps, window, cx)
+                                        }),
+                                    ))
+                                    .children(menu),
+                            ),
                     ),
             )
             .child(card(theme).children(rows).when(empty, |card| {
@@ -1411,11 +1637,11 @@ impl Settings {
                             div()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text)
-                                .child("No app rules yet"),
+                                .child("No rules yet"),
                         )
                         .child(
                             div().text_xs().text_color(theme.muted).child(
-                                "Click \"+ Add app\" to pair a program with a Wi-Fi profile.",
+                                "Use \"+ Add app\" for any program, or \"+ Website rule\" for browser URL rules.",
                             ),
                         ),
                 )
@@ -1653,6 +1879,7 @@ impl Render for Settings {
                         .occlude()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.menu = None;
+                            this.app_query.clear();
                             cx.notify();
                         })),
                 ))

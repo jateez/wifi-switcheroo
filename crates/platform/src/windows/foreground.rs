@@ -13,7 +13,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationValuePattern,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ValuePatternId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ListControlTypeId,
+    UIA_MenuBarControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TreeControlTypeId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetForegroundWindow, GetWindowThreadProcessId,
@@ -23,7 +25,7 @@ use windows::core::{BOOL, PWSTR};
 /// Store apps are drawn inside a window owned by this process.
 const STORE_APP_HOST: &str = "ApplicationFrameHost.exe";
 
-const MAX_UIA_DEPTH: usize = 10;
+const MAX_UIA_DEPTH: usize = 14;
 const MAX_UIA_NODES: usize = 160;
 
 thread_local! {
@@ -127,8 +129,19 @@ fn read_address_bar(uia: &IUIAutomation, hwnd: HWND) -> Option<String> {
                 break;
             }
             let control_type = elem.CurrentControlType().ok();
-            // Never descend into web page documents.
-            if control_type == Some(UIA_DocumentControlTypeId) {
+            // Never descend into web page documents, tab strips, or heavy list/tree/menu subtrees
+            // so 30+ open browser tabs never exhaust the node budget before reaching the omnibox.
+            if control_type.is_some_and(|ct| {
+                [
+                    UIA_DocumentControlTypeId,
+                    UIA_TabControlTypeId,
+                    UIA_TabItemControlTypeId,
+                    UIA_ListControlTypeId,
+                    UIA_TreeControlTypeId,
+                    UIA_MenuBarControlTypeId,
+                ]
+                .contains(&ct)
+            }) {
                 continue;
             }
             if control_type == Some(UIA_EditControlTypeId)

@@ -241,12 +241,20 @@ pub fn url_matches(pattern: &str, active_url: &str) -> bool {
     if pat.is_empty() || url.is_empty() {
         return false;
     }
-    let host = url.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = url.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(authority)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
     if let Some(suffix) = pat.strip_prefix("*.") {
         return host == suffix || host.ends_with(&format!(".{suffix}"));
     }
     if pat.contains('/') {
-        url.starts_with(&pat) || url.contains(&pat)
+        let target = url.split(['?', '#']).next().unwrap_or("");
+        target.starts_with(&pat)
+    } else if pat.contains(':') {
+        authority.contains(&pat)
     } else {
         host.contains(&pat)
     }
@@ -360,8 +368,18 @@ mod tests {
     #[test]
     fn wildcard_and_browser_detection_work() {
         assert!(url_matches("*.internal.example", "https://api.internal.example/v1"));
+        assert!(url_matches("*.internal.example", "https://api.internal.example:8443/v1"));
         assert!(url_matches("*.internal.example", "internal.example"));
         assert!(!url_matches("*.internal.example", "notinternal.example"));
+        assert!(url_matches("localhost:3000", "http://localhost:3000/dashboard"));
+        assert!(url_matches(
+            "staging.example.com/admin",
+            "https://staging.example.com/admin/users"
+        ));
+        assert!(!url_matches(
+            "staging.example.com/admin",
+            "https://google.com/search?q=staging.example.com/admin"
+        ));
         assert!(is_browser_path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
         assert!(is_browser_path(r"C:\Program Files\Mozilla Firefox\firefox.exe"));
         assert!(!is_browser_path(r"C:\Users\me\AppData\Local\Programs\Zed\Zed.exe"));

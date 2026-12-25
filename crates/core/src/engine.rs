@@ -4,6 +4,7 @@
 //! waits until `next_wake`, then calls `run`. When `next_wake` is `None` there
 //! is nothing to do, so the program can stay fully idle.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::Config;
@@ -15,6 +16,7 @@ pub const SCAN: Duration = Duration::from_secs(5);
 /// How long connecting may take.
 pub const CONNECT: Duration = Duration::from_secs(15);
 const FIRST_RETRY: Duration = Duration::from_secs(30);
+const FIRST_TIMEOUT_BACKOFF: Duration = Duration::from_secs(60);
 const LONGEST_RETRY: Duration = Duration::from_secs(600);
 
 /// The Wi-Fi operations the engine needs.
@@ -75,8 +77,9 @@ pub struct Engine {
     wake: Option<Instant>,
     /// Whether any target in the current priority list has been reached since the app focused.
     reached: bool,
-    /// Networks in the current priority list that already timed out during this switching cycle.
-    timed_out: Vec<String>,
+    /// Per-network timeout backoff `(attempts, retry_after)` so a broken higher-priority SSID
+    /// does not thrash the connection every periodic check while comfortably on a fallback.
+    timed_out: HashMap<String, (u32, Instant)>,
     failure: Option<Failure>,
 }
 
@@ -91,7 +94,7 @@ impl Engine {
             phase: Phase::Checking,
             wake: None,
             reached: false,
-            timed_out: Vec::new(),
+            timed_out: HashMap::new(),
             failure: None,
         }
     }
@@ -188,6 +191,7 @@ impl Engine {
 
         // Highest priority target already connected: nothing more to do until next check.
         if current.as_deref() == targets.first().map(String::as_str) {
+            self.timed_out.remove(targets[0].as_str());
             self.mark_reached(now);
             return Ok(());
         }
@@ -195,6 +199,7 @@ impl Engine {
         // If we are currently connecting to a specific candidate, see if it finished or timed out.
         if let Phase::Connecting { target, until } = self.phase.clone() {
             if current.as_deref() == Some(target.as_str()) {
+                self.timed_out.remove(target.as_str());
                 self.mark_reached(now);
                 return Ok(());
             }
@@ -202,14 +207,13 @@ impl Engine {
                 self.wake = Some(until);
                 return Ok(());
             }
-            if !self.timed_out.iter().any(|t| t == &target) {
-                self.timed_out.push(target.clone());
-            }
+            self.record_timeout(target.clone(), now);
             self.phase = Phase::Checking;
             // Try the next in-range fallback in the priority list before failing.
             let available = network.in_range().map_err(|e| (label(), Reason::Error(e)))?;
-            if let Some(next) = self.best_candidate(targets, current.as_deref(), &available) {
+            if let Some(next) = self.best_candidate(targets, current.as_deref(), &available, now) {
                 if current.as_deref() == Some(next) {
+                    self.timed_out.remove(next);
                     self.mark_reached(now);
                     return Ok(());
                 }
@@ -225,8 +229,8 @@ impl Engine {
 
         let available = network.in_range().map_err(|e| (label(), Reason::Error(e)))?;
         let primary = &targets[0];
-        let primary_available = available.iter().any(|name| name == primary)
-            && !self.timed_out.iter().any(|t| t == primary);
+        let primary_available =
+            available.iter().any(|name| name == primary) && !self.is_backed_off(primary, now);
 
         // Priority #1 is ready right now: connect immediately.
         if primary_available {
@@ -237,9 +241,9 @@ impl Engine {
             return Ok(());
         }
 
-        // If already on a lower-priority target and priority #1 is not in range, stay put
-        // without triggering unnecessary scans or drops.
-        if let Some(best) = self.best_candidate(targets, current.as_deref(), &available)
+        // If already on a lower-priority target and priority #1 is not in range (or is backed off),
+        // stay put without triggering unnecessary scans or drops.
+        if let Some(best) = self.best_candidate(targets, current.as_deref(), &available, now)
             && current.as_deref() == Some(best)
         {
             self.mark_reached(now);
@@ -261,8 +265,11 @@ impl Engine {
             Phase::Scanning { .. } => {
                 // Scan finished (or timed out): connect to the highest-priority target in range,
                 // or stay on the default connected Wi-Fi if none exist in range.
-                if let Some(best) = self.best_candidate(targets, current.as_deref(), &available) {
+                if let Some(best) =
+                    self.best_candidate(targets, current.as_deref(), &available, now)
+                {
                     if current.as_deref() == Some(best) {
+                        self.timed_out.remove(best);
                         self.mark_reached(now);
                         return Ok(());
                     }
@@ -280,16 +287,28 @@ impl Engine {
         Ok(())
     }
 
+    fn is_backed_off(&self, network: &str, now: Instant) -> bool {
+        self.timed_out.get(network).is_some_and(|&(_, until)| now < until)
+    }
+
+    fn record_timeout(&mut self, network: String, now: Instant) {
+        let attempts = self.timed_out.get(&network).map_or(1, |&(n, _)| n + 1);
+        let delay =
+            FIRST_TIMEOUT_BACKOFF.saturating_mul(1 << (attempts - 1).min(10)).min(LONGEST_RETRY);
+        self.timed_out.insert(network, (attempts, now + delay));
+    }
+
     fn best_candidate<'a>(
         &self,
         targets: &'a [String],
         current: Option<&str>,
         available: &[String],
+        now: Instant,
     ) -> Option<&'a str> {
         targets
             .iter()
             .find(|target| {
-                !self.timed_out.iter().any(|t| t == *target)
+                !self.is_backed_off(target, now)
                     && (current == Some(target.as_str())
                         || available.iter().any(|name| name == *target))
             })
@@ -300,7 +319,6 @@ impl Engine {
         self.phase = Phase::Checking;
         self.reached = true;
         self.failure = None;
-        self.timed_out.clear();
         self.wake = self.config.periodic_check.then(|| now + self.config.check_interval());
     }
 
@@ -410,7 +428,11 @@ mod tests {
     }
 
     /// Runs everything due up to `end`, the way the real program does.
-    fn run_until(engine: &mut Engine, fake: &Fake, end: Instant) -> Vec<Event<&'static str>> {
+    fn run_until<N: Network<Error = &'static str>>(
+        engine: &mut Engine,
+        fake: &N,
+        end: Instant,
+    ) -> Vec<Event<&'static str>> {
         let mut events = Vec::new();
         for _ in 0..1000 {
             match engine.next_wake() {
@@ -680,5 +702,71 @@ mod tests {
         engine.app_changed(app("mail"), None, t);
         engine.set_config(Config::default(), t);
         assert_eq!(engine.next_wake(), None);
+    }
+
+    #[test]
+    fn timed_out_primary_backs_off_while_staying_on_fallback() {
+        struct SelectiveFake {
+            current: RefCell<Option<String>>,
+            available: RefCell<Vec<String>>,
+            connects: RefCell<Vec<String>>,
+            reject: &'static str,
+        }
+        impl Network for SelectiveFake {
+            type Error = &'static str;
+            fn current(&self) -> Result<Option<String>, Self::Error> {
+                Ok(self.current.borrow().clone())
+            }
+            fn in_range(&self) -> Result<Vec<String>, Self::Error> {
+                Ok(self.available.borrow().clone())
+            }
+            fn scan(&self) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn connect(&self, network: &str) -> Result<(), Self::Error> {
+                self.connects.borrow_mut().push(network.to_owned());
+                if network != self.reject {
+                    *self.current.borrow_mut() = Some(network.to_owned());
+                }
+                Ok(())
+            }
+        }
+
+        let config = Config {
+            periodic_check: true,
+            check_every_seconds: 30,
+            rules: vec![Rule {
+                app: "mail".into(),
+                network: "WifiA".into(),
+                fallbacks: vec!["WifiB".into()],
+                url: None,
+            }],
+            ..Config::default()
+        };
+        let fake = SelectiveFake {
+            current: RefCell::new(Some("Home".into())),
+            available: RefCell::new(vec!["WifiA".into(), "WifiB".into()]),
+            connects: RefCell::new(Vec::new()),
+            reject: "WifiA",
+        };
+        let (mut engine, t) = (Engine::new(config), Instant::now());
+        engine.app_changed(app("mail"), None, t);
+
+        // t+2: tries WifiA; t+17: WifiA times out (60s backoff until t+77) and engine falls back
+        // to WifiB; t+32: confirms WifiB and schedules next periodic check at t+62.
+        assert!(run_until(&mut engine, &fake, t + secs(35)).is_empty());
+        assert_eq!(fake.current.borrow().as_deref(), Some("WifiB"));
+        assert_eq!(fake.connects.borrow().as_slice(), ["WifiA", "WifiB"]);
+
+        // t+62 periodic check: WifiA is still in 60s timeout backoff, so we stay smoothly on WifiB
+        // without thrashing.
+        assert!(run_until(&mut engine, &fake, t + secs(70)).is_empty());
+        assert_eq!(fake.current.borrow().as_deref(), Some("WifiB"));
+        assert_eq!(fake.connects.borrow().as_slice(), ["WifiA", "WifiB"]);
+
+        // After the 60s backoff expires (t+77), the t+92 periodic check retries WifiA once more.
+        assert!(run_until(&mut engine, &fake, t + secs(115)).is_empty());
+        assert_eq!(fake.connects.borrow().iter().filter(|n| n.as_str() == "WifiA").count(), 2);
+        assert_eq!(fake.current.borrow().as_deref(), Some("WifiB"));
     }
 }
