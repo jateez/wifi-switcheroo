@@ -81,12 +81,30 @@ jobs:
           # Runs on computers without the Visual C++ runtime installed.
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --release --locked -p wifi-switcheroo
-      - name: Package
+      - name: Package & build installer
         run: |
-          New-Item -ItemType Directory dist | Out-Null
+          $version = "${{ steps.version.outputs.version }}"
+          New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/wifi-switcheroo.exe dist/
-          $hash = (Get-FileHash dist/wifi-switcheroo.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  wifi-switcheroo.exe" | Out-File dist/wifi-switcheroo.exe.sha256 -Encoding ascii
+
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc -and (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
+            $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          }
+          $exeAbs = (Resolve-Path target/release/wifi-switcheroo.exe).Path
+          $distAbs = (Resolve-Path dist).Path
+          & $iscc "/DMyAppVersion=$version" "/DMyExePath=$exeAbs" "/DMyOutputDir=$distAbs" "/DMyOutputBaseFilename=wifi-switcheroo-x64-setup" installer/wifi-switcheroo.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          foreach ($file in @('wifi-switcheroo.exe', 'wifi-switcheroo-x64-setup.exe')) {
+            $hash = (Get-FileHash "dist/$file" -Algorithm SHA256).Hash.ToLower()
+            "$hash  $file" | Out-File "dist/$file.sha256" -Encoding ascii
+          }
+          Get-Content dist/*.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wifi-switcheroo

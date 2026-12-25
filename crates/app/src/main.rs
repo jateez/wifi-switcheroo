@@ -10,9 +10,23 @@ mod agent;
 mod settings;
 mod theme;
 
-use switcheroo_platform::shell;
+use switcheroo_platform::{shell, system};
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--install") {
+        if let Err(error) = system::install() {
+            eprintln!("could not install: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::args().any(|arg| arg == "--uninstall") {
+        if let Err(error) = system::uninstall() {
+            eprintln!("could not uninstall: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().any(|arg| arg == "--settings") {
         return settings::run();
     }
