@@ -1,6 +1,8 @@
 //! Settings folder, start with Windows, Start Menu shortcut, and opening Windows settings pages.
 
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::{env, fs, io};
 
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
@@ -13,10 +15,13 @@ use windows::Win32::System::Registry::{
     RegSetKeyValueW,
 };
 use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteW, ShellLink};
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
 use super::from_wide;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const FIREWALL_RULE_NAME: &str = "Wi-Fi Switcheroo";
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("WifiSwitcheroo");
@@ -205,7 +210,164 @@ pub fn open_hotspot_settings() {
     open_settings_page("ms-settings:network-mobilehotspot");
 }
 
+/// Whether Windows Defender Firewall has an inbound Allow rule for this program
+/// covering both Private and Public (Mobile hotspot) profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirewallState {
+    Allowed,
+    Missing,
+    Unknown,
+}
+
+/// Checks whether the `Wi-Fi Switcheroo` inbound firewall rule exists and covers
+/// the current executable on both Private and Public profiles.
+pub fn firewall_state() -> FirewallState {
+    let Ok(exe) = env::current_exe() else { return FirewallState::Unknown };
+    let Ok(output) = query_firewall_rule() else { return FirewallState::Unknown };
+    parse_firewall_rule(&output, &exe.to_string_lossy())
+}
+
+/// Prompts for UAC elevation to allow this program inbound on Private and Public
+/// profiles in Windows Defender Firewall using signed `netsh.exe`, restricted to
+/// `remote_cidrs` (defaulting to `192.168.137.0/24`) plus `127.0.0.1`.
+pub fn allow_in_firewall(remote_cidrs: &[String]) -> io::Result<()> {
+    let exe = env::current_exe()?;
+    let exe_str = exe.to_string_lossy();
+    let remote_ip = firewall_remote_ip(remote_cidrs);
+    let rule_exists = query_firewall_rule()
+        .is_ok_and(|out| out.to_ascii_lowercase().contains("wi-fi switcheroo"));
+    let args = if rule_exists {
+        format!(
+            "advfirewall firewall set rule name=\"{FIREWALL_RULE_NAME}\" \
+             new dir=in action=allow program=\"{exe_str}\" profile=private,public \
+             remoteip={remote_ip} enable=yes"
+        )
+    } else {
+        format!(
+            "advfirewall firewall add rule name=\"{FIREWALL_RULE_NAME}\" \
+             dir=in action=allow program=\"{exe_str}\" profile=private,public \
+             remoteip={remote_ip} enable=yes"
+        )
+    };
+    let args_h = HSTRING::from(args);
+    let result =
+        unsafe { ShellExecuteW(None, w!("runas"), w!("netsh.exe"), &args_h, None, SW_HIDE) };
+    if (result.0 as isize) > 32 {
+        Ok(())
+    } else {
+        Err(io::Error::other("Windows Firewall elevation was cancelled or failed"))
+    }
+}
+
+fn firewall_remote_ip(remote_cidrs: &[String]) -> String {
+    let mut entries = vec!["127.0.0.1".to_owned()];
+    for cidr in remote_cidrs {
+        let trimmed = cidr.trim();
+        let safe = !trimmed.is_empty()
+            && trimmed != "0.0.0.0/0"
+            && trimmed != "::/0"
+            && trimmed.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '/'));
+        if safe && !entries.iter().any(|existing| existing == trimmed) {
+            entries.push(trimmed.to_owned());
+        }
+    }
+    if entries.len() == 1 {
+        entries.push("192.168.137.0/24".to_owned());
+    }
+    entries.join(",")
+}
+
+/// Prompts for UAC elevation to remove the `Wi-Fi Switcheroo` inbound rule from
+/// Windows Defender Firewall using signed `netsh.exe`.
+pub fn remove_from_firewall() -> io::Result<()> {
+    let args =
+        HSTRING::from(format!("advfirewall firewall delete rule name=\"{FIREWALL_RULE_NAME}\""));
+    let result = unsafe { ShellExecuteW(None, w!("runas"), w!("netsh.exe"), &args, None, SW_HIDE) };
+    if (result.0 as isize) > 32 {
+        Ok(())
+    } else {
+        Err(io::Error::other("Windows Firewall elevation was cancelled or failed"))
+    }
+}
+
+fn query_firewall_rule() -> io::Result<String> {
+    let output = Command::new("netsh.exe")
+        .args([
+            "advfirewall",
+            "firewall",
+            "show",
+            "rule",
+            &format!("name={FIREWALL_RULE_NAME}"),
+            "verbose",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn parse_firewall_rule(output: &str, exe_path: &str) -> FirewallState {
+    let lower = output.to_ascii_lowercase();
+    let exe_lower = exe_path.to_ascii_lowercase();
+    if !lower.contains(&exe_lower) {
+        return FirewallState::Missing;
+    }
+    let has_private_public = (lower.contains("private") && lower.contains("public"))
+        || lower.contains("profiles:") && lower.contains("any");
+    let enabled = lower.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("enabled:") && trimmed.ends_with("yes")
+    });
+    let allow = lower.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("action:") && trimmed.ends_with("allow")
+    });
+    let scoped_remote = !lower.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("remoteip:") && trimmed.ends_with("any")
+    });
+    if has_private_public && enabled && allow && scoped_remote {
+        FirewallState::Allowed
+    } else {
+        FirewallState::Missing
+    }
+}
+
 fn open_settings_page(page: &str) {
     let page = HSTRING::from(page);
     unsafe { ShellExecuteW(None, w!("open"), &page, None, None, SW_SHOWNORMAL) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_netsh_firewall_rule_output() {
+        let exe = r"C:\Users\me\AppData\Local\Programs\WifiSwitcheroo\wifi-switcheroo.exe";
+        let ok = format!(
+            "Rule Name: Wi-Fi Switcheroo\nEnabled: Yes\nDirection: In\n\
+             Profiles: Private,Public\nRemoteIP: 127.0.0.1,192.168.137.0/24\n\
+             Program: {exe}\nAction: Allow\n"
+        );
+        assert_eq!(parse_firewall_rule(&ok, exe), FirewallState::Allowed);
+
+        let open_remote = ok.replace("127.0.0.1,192.168.137.0/24", "Any");
+        assert_eq!(parse_firewall_rule(&open_remote, exe), FirewallState::Missing);
+
+        let private_only = ok.replace("Private,Public", "Private");
+        assert_eq!(parse_firewall_rule(&private_only, exe), FirewallState::Missing);
+
+        let wrong_exe = ok.replace(exe, r"C:\Other\wifi-switcheroo.exe");
+        assert_eq!(parse_firewall_rule(&wrong_exe, exe), FirewallState::Missing);
+
+        assert_eq!(
+            parse_firewall_rule("No rules match the specified criteria.", exe),
+            FirewallState::Missing
+        );
+        assert_eq!(
+            firewall_remote_ip(&["192.168.137.0/24".into(), "0.0.0.0/0".into()]),
+            "127.0.0.1,192.168.137.0/24"
+        );
+        assert_eq!(firewall_remote_ip(&[]), "127.0.0.1,192.168.137.0/24");
+    }
 }

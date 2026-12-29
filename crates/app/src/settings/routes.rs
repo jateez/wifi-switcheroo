@@ -272,6 +272,15 @@ impl Settings {
         cx.notify();
     }
 
+    fn reset_proxy_config(&mut self, cx: &mut Context<Self>) {
+        self.edit = None;
+        self.menu = None;
+        self.test_input.clear();
+        self.config.proxy = ProxyConfig::default();
+        self.toml_notice = Some((true, "Cleared and disabled proxy configuration.".into()));
+        self.save(cx);
+    }
+
     fn choose_network(&mut self, choice: Choice, name: Option<String>, cx: &mut Context<Self>) {
         if let Choice::Adapter(i) = choice {
             if let Some(name) = name {
@@ -1114,6 +1123,7 @@ impl Settings {
         let has_whatsapp =
             proxy.routes.iter().any(|r| r.hosts.iter().any(|h| h.eq_ignore_ascii_case("whatsapp")));
         let has_databases = proxy.routes.iter().any(|r| !r.ports.is_empty());
+        let has_proxy_config = *proxy != ProxyConfig::default();
         let copy_toml_done = self.copied.as_deref() == Some("copy-toml");
 
         let section = div().flex_none().flex().flex_col().gap_3().child(
@@ -1134,6 +1144,24 @@ impl Settings {
                         .flex_none()
                         .items_center()
                         .gap_2()
+                        .when(has_proxy_config, |bar| {
+                            bar.child(
+                                plain_button("reset-proxy", theme)
+                                    .border_color(theme.divider)
+                                    .bg(theme.card)
+                                    .text_color(theme.muted)
+                                    .hover(move |style| {
+                                        style
+                                            .border_color(theme.error)
+                                            .bg(theme.error_bg)
+                                            .text_color(theme.error)
+                                    })
+                                    .child("Clear & disable")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reset_proxy_config(cx);
+                                    })),
+                            )
+                        })
                         .child(
                             button("copy-toml", theme)
                                 .when(copy_toml_done, |b| {
@@ -1368,6 +1396,124 @@ impl Settings {
             )
             .children(self.forward_rows(theme, cx));
 
+        let readiness_panel = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .border_t_1()
+            .border_color(theme.divider)
+            .px_4()
+            .py_3()
+            .bg(theme.subtle)
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.muted)
+                    .child("HOTSPOT READINESS"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("Windows Mobile hotspot (192.168.137.1)"),
+                            )
+                            .child(if self.hotspot_active {
+                                badge("Active", theme.success_bg, theme.success, theme.success)
+                            } else {
+                                badge("Off", theme.warning_bg, theme.warning, theme.warning)
+                            }),
+                    )
+                    .when(!self.hotspot_active, |row| {
+                        row.child(
+                            button("open-hotspot-ready", theme)
+                                .child("Turn on Mobile hotspot")
+                                .on_click(|_, _, _| system::open_hotspot_settings()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("Windows Firewall (Private & Public)"),
+                            )
+                            .child(match self.firewall_state {
+                                system::FirewallState::Allowed => {
+                                    badge("Allowed", theme.success_bg, theme.success, theme.success)
+                                }
+                                system::FirewallState::Missing => badge(
+                                    "Blocked on Public/Private",
+                                    theme.warning_bg,
+                                    theme.warning,
+                                    theme.warning,
+                                ),
+                                system::FirewallState::Unknown => badge(
+                                    "Checking...",
+                                    theme.card,
+                                    theme.divider,
+                                    theme.muted,
+                                ),
+                            }),
+                    )
+                    .when(self.firewall_state == system::FirewallState::Allowed, |row| {
+                        row.child(
+                            plain_button("remove-firewall", theme)
+                                .border_color(theme.divider)
+                                .bg(theme.card)
+                                .text_color(theme.muted)
+                                .hover(move |style| {
+                                    style
+                                        .border_color(theme.error)
+                                        .bg(theme.error_bg)
+                                        .text_color(theme.error)
+                                })
+                                .child("Remove rule")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.remove_firewall(cx);
+                                })),
+                        )
+                    })
+                    .when(self.firewall_state == system::FirewallState::Missing, |row| {
+                        row.child(
+                            highlighted_button("allow-firewall", theme)
+                                .child("Allow in Windows Firewall")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.allow_firewall(cx);
+                                })),
+                        )
+                    }),
+            )
+            .when(self.firewall_state == system::FirewallState::Missing, |panel| {
+                panel.child(caption_text(
+                    "Windows marks Mobile hotspot as a Public network. Allow Wi-Fi Switcheroo so phones and laptops can reach the proxy and setup page.",
+                    theme,
+                ))
+            });
+
         let qr_panel = self.qr_cache.as_ref().map(|(url, qr_img)| {
             let copy_url = url.clone();
             let copied_qr = self.copied.as_deref() == Some("copy-qr-url");
@@ -1497,6 +1643,7 @@ impl Settings {
                         )),
                 )
                 .children(self.edit_error(&[Field::Clients], theme))
+                .child(readiness_panel)
                 .children(qr_panel)
                 .child(self.copy_row(
                     "copy-hotspot",
