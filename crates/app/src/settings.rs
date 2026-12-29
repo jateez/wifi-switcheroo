@@ -334,7 +334,9 @@ impl Settings {
 
     pub(super) fn allow_firewall(&mut self, cx: &mut Context<Self>) {
         self.problem = None;
-        match system::allow_in_firewall() {
+        let cidrs: Vec<String> =
+            self.config.proxy.clients.iter().map(ToString::to_string).collect();
+        match system::allow_in_firewall(&cidrs) {
             Ok(()) => {
                 self.firewall_state = system::FirewallState::Unknown;
                 self.probe_proxy(1500, cx);

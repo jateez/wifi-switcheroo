@@ -228,21 +228,25 @@ pub fn firewall_state() -> FirewallState {
 }
 
 /// Prompts for UAC elevation to allow this program inbound on Private and Public
-/// profiles in Windows Defender Firewall using signed `netsh.exe`.
-pub fn allow_in_firewall() -> io::Result<()> {
+/// profiles in Windows Defender Firewall using signed `netsh.exe`, restricted to
+/// `remote_cidrs` (defaulting to `192.168.137.0/24`) plus `127.0.0.1`.
+pub fn allow_in_firewall(remote_cidrs: &[String]) -> io::Result<()> {
     let exe = env::current_exe()?;
     let exe_str = exe.to_string_lossy();
+    let remote_ip = firewall_remote_ip(remote_cidrs);
     let rule_exists = query_firewall_rule()
         .is_ok_and(|out| out.to_ascii_lowercase().contains("wi-fi switcheroo"));
     let args = if rule_exists {
         format!(
             "advfirewall firewall set rule name=\"{FIREWALL_RULE_NAME}\" \
-             new dir=in action=allow program=\"{exe_str}\" profile=private,public enable=yes"
+             new dir=in action=allow program=\"{exe_str}\" profile=private,public \
+             remoteip={remote_ip} enable=yes"
         )
     } else {
         format!(
             "advfirewall firewall add rule name=\"{FIREWALL_RULE_NAME}\" \
-             dir=in action=allow program=\"{exe_str}\" profile=private,public enable=yes"
+             dir=in action=allow program=\"{exe_str}\" profile=private,public \
+             remoteip={remote_ip} enable=yes"
         )
     };
     let args_h = HSTRING::from(args);
@@ -253,6 +257,24 @@ pub fn allow_in_firewall() -> io::Result<()> {
     } else {
         Err(io::Error::other("Windows Firewall elevation was cancelled or failed"))
     }
+}
+
+fn firewall_remote_ip(remote_cidrs: &[String]) -> String {
+    let mut entries = vec!["127.0.0.1".to_owned()];
+    for cidr in remote_cidrs {
+        let trimmed = cidr.trim();
+        let safe = !trimmed.is_empty()
+            && trimmed != "0.0.0.0/0"
+            && trimmed != "::/0"
+            && trimmed.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '/'));
+        if safe && !entries.iter().any(|existing| existing == trimmed) {
+            entries.push(trimmed.to_owned());
+        }
+    }
+    if entries.len() == 1 {
+        entries.push("192.168.137.0/24".to_owned());
+    }
+    entries.join(",")
 }
 
 /// Prompts for UAC elevation to remove the `Wi-Fi Switcheroo` inbound rule from
@@ -299,7 +321,11 @@ fn parse_firewall_rule(output: &str, exe_path: &str) -> FirewallState {
         let trimmed = line.trim();
         trimmed.starts_with("action:") && trimmed.ends_with("allow")
     });
-    if has_private_public && enabled && allow {
+    let scoped_remote = !lower.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("remoteip:") && trimmed.ends_with("any")
+    });
+    if has_private_public && enabled && allow && scoped_remote {
         FirewallState::Allowed
     } else {
         FirewallState::Missing
@@ -320,9 +346,13 @@ mod tests {
         let exe = r"C:\Users\me\AppData\Local\Programs\WifiSwitcheroo\wifi-switcheroo.exe";
         let ok = format!(
             "Rule Name: Wi-Fi Switcheroo\nEnabled: Yes\nDirection: In\n\
-             Profiles: Private,Public\nProgram: {exe}\nAction: Allow\n"
+             Profiles: Private,Public\nRemoteIP: 127.0.0.1,192.168.137.0/24\n\
+             Program: {exe}\nAction: Allow\n"
         );
         assert_eq!(parse_firewall_rule(&ok, exe), FirewallState::Allowed);
+
+        let open_remote = ok.replace("127.0.0.1,192.168.137.0/24", "Any");
+        assert_eq!(parse_firewall_rule(&open_remote, exe), FirewallState::Missing);
 
         let private_only = ok.replace("Private,Public", "Private");
         assert_eq!(parse_firewall_rule(&private_only, exe), FirewallState::Missing);
@@ -334,5 +364,10 @@ mod tests {
             parse_firewall_rule("No rules match the specified criteria.", exe),
             FirewallState::Missing
         );
+        assert_eq!(
+            firewall_remote_ip(&["192.168.137.0/24".into(), "0.0.0.0/0".into()]),
+            "127.0.0.1,192.168.137.0/24"
+        );
+        assert_eq!(firewall_remote_ip(&[]), "127.0.0.1,192.168.137.0/24");
     }
 }
