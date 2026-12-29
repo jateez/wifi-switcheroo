@@ -189,6 +189,8 @@ struct Settings {
     config: Config,
     tab: Tab,
     proxy_health: ProxyHealth,
+    hotspot_active: bool,
+    firewall_state: system::FirewallState,
     /// Display names, in the same order as the rules.
     names: Vec<SharedString>,
     networks: Vec<String>,
@@ -247,6 +249,8 @@ impl Settings {
             config: Config::default(),
             tab: Tab::Apps,
             proxy_health: ProxyHealth::Off,
+            hotspot_active: false,
+            firewall_state: system::FirewallState::Unknown,
             names: Vec::new(),
             networks: Vec::new(),
             connected: None,
@@ -297,26 +301,65 @@ impl Settings {
     pub(super) fn probe_proxy(&mut self, delay_ms: u64, cx: &mut Context<Self>) {
         if !self.config.proxy.enabled {
             self.proxy_health = ProxyHealth::Off;
+            self.hotspot_active = false;
+            self.firewall_state = system::FirewallState::Unknown;
             return;
         }
         let port = self.config.proxy.listen.port();
+        let shared = self.config.proxy.is_shared();
         self.proxy_health = ProxyHealth::Checking;
         let job = cx.background_spawn(async move {
             if delay_ms > 0 {
                 std::thread::sleep(Duration::from_millis(delay_ms));
             }
-            check_local_proxy(port)
+            let health = check_local_proxy(port);
+            let hotspot = if shared { net::hotspot_active() } else { false };
+            let firewall =
+                if shared { system::firewall_state() } else { system::FirewallState::Unknown };
+            (health, hotspot, firewall)
         });
         cx.spawn(async move |this, cx| {
-            let health = job.await;
+            let (health, hotspot, firewall) = job.await;
             let _ = this.update(cx, |this, cx| {
                 if this.config.proxy.enabled && this.config.proxy.listen.port() == port {
                     this.proxy_health = health;
+                    this.hotspot_active = hotspot;
+                    this.firewall_state = firewall;
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    pub(super) fn allow_firewall(&mut self, cx: &mut Context<Self>) {
+        self.problem = None;
+        let cidrs: Vec<String> =
+            self.config.proxy.clients.iter().map(ToString::to_string).collect();
+        match system::allow_in_firewall(&cidrs) {
+            Ok(()) => {
+                self.firewall_state = system::FirewallState::Unknown;
+                self.probe_proxy(1500, cx);
+            }
+            Err(error) => {
+                self.problem = Some(format!("{error}.").into());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn remove_firewall(&mut self, cx: &mut Context<Self>) {
+        self.problem = None;
+        match system::remove_from_firewall() {
+            Ok(()) => {
+                self.firewall_state = system::FirewallState::Unknown;
+                self.probe_proxy(1500, cx);
+            }
+            Err(error) => {
+                self.problem = Some(format!("{error}.").into());
+            }
+        }
+        cx.notify();
     }
 
     fn reload(&mut self) {

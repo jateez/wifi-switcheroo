@@ -246,6 +246,11 @@ impl Cidr {
         let difference = mine ^ other;
         size == other_size && difference.leading_zeros() >= u32::from(self.prefix)
     }
+
+    /// True for `/0` ranges (`0.0.0.0/0` or `::/0`) that would expose the proxy to everyone.
+    pub fn is_wildcard(&self) -> bool {
+        self.prefix == 0
+    }
 }
 
 impl FromStr for Cidr {
@@ -319,6 +324,12 @@ impl ProxyConfig {
         let mut clients = Vec::new();
         for item in split_list(text) {
             let range = item.parse::<Cidr>()?;
+            if range.is_wildcard() {
+                return Err(
+                    "Wildcard ranges (0.0.0.0/0 or ::/0) are not allowed. Use a specific IP or hotspot range like 192.168.137.0/24."
+                        .into(),
+                );
+            }
             if !clients.contains(&range) {
                 clients.push(range);
             }
@@ -534,6 +545,12 @@ impl ProxyConfig {
         };
         if parsed.listen.port() == 0 {
             return Err("Proxy listen port cannot be 0.".into());
+        }
+        if parsed.clients.iter().any(Cidr::is_wildcard) {
+            return Err(
+                "Wildcard clients (0.0.0.0/0 or ::/0) are not allowed. Use a specific IP or hotspot range like 192.168.137.0/24."
+                    .into(),
+            );
         }
         for pinned in &parsed.ports {
             if pinned.listen.port() == 0 {
@@ -878,7 +895,7 @@ pub fn parse_http(head: &[u8]) -> Option<Request> {
     }
     if method == "GET" {
         match target.split('?').next() {
-            Some("/proxy.pac") => return Some(Request::Pac),
+            Some("/proxy.pac" | "/wpad.dat") => return Some(Request::Pac),
             Some("/" | "/setup") => return Some(Request::SetupPage),
             _ => {}
         }
@@ -1161,11 +1178,18 @@ mod tests {
         assert!(ProxyConfig::from_toml_snippet("").is_err());
         assert!(ProxyConfig::from_toml_snippet("not = [valid").is_err());
         assert!(
+            ProxyConfig::from_toml_snippet("[proxy]\nenabled = true\nclients = [\"0.0.0.0/0\"]\n")
+                .is_err()
+        );
+        assert!(
             ProxyConfig::from_toml_snippet(
                 "[proxy]\n[[proxy.forward]]\nlisten = \"127.0.0.1:15432\"\nto = \"bad-target\"\n"
             )
             .is_err()
         );
+        let mut guarded = ProxyConfig::default();
+        assert!(guarded.set_clients("0.0.0.0/0").is_err());
+        assert!(guarded.set_clients("::/0").is_err());
     }
 
     #[test]
@@ -1199,6 +1223,7 @@ mod tests {
         let all = config.proxy.pac("192.168.137.1:8899".parse().unwrap(), true);
         assert!(all.ends_with("return proxy;\n}\n"));
         assert_eq!(parse_http(b"GET /proxy.pac HTTP/1.1\r\n\r\n"), Some(Request::Pac));
+        assert_eq!(parse_http(b"GET /wpad.dat HTTP/1.1\r\n\r\n"), Some(Request::Pac));
     }
 
     #[test]
