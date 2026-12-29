@@ -36,11 +36,82 @@ Launch **Wi-Fi Switcheroo** from the Start Menu (or run `wifi-switcheroo.exe`). 
 - **Check periodically:** when enabled, Wi-Fi Switcheroo re-verifies the network if it changes while you stay in a paired app. Pick a preset (`15 s`, `30 s`, `1 min`, `5 min`) or click the custom seconds box next to them to type any interval from `5` to `86400` seconds. When turned off, it switches once when the app comes to the front and leaves the network alone afterward.
 - **Appearance:** choose **System**, **Light**, or **Dark** theme right in General settings.
 
+### Routing Proxy (Multiple Wi-Fi Adapters at Once)
+
+With two or more Wi-Fi adapters (built-in plus any number of USB Wi-Fi dongles — no adapter limit), every network can stay connected simultaneously and each connection uses the right adapter. Open the **Multi-Wi-Fi Proxy** tab in Settings and turn on **Routing proxy**. Everything can be added, changed and removed there:
+
+- **Wi-Fi adapters:** lists every detected Wi-Fi adapter dynamically (`Wi-Fi`, `Wi-Fi 2`, `Wi-Fi 3`, …) with its IPv4 address and a 1-click saved-network selector so you can assign each adapter to a different network directly inside the app.
+
+- **Routes & live tester:** click **+ Add route** and type or paste sites, web addresses, IP addresses, ranges or ports, separated by commas. Then pick a network. **+ WhatsApp** and **+ Databases** add ready-made routes, and **Test a destination** shows immediately which Wi-Fi network any URL, IP, or `host:port` will use.
+- **Dedicated network ports:** click **+ Pin network** to open an extra HTTP/SOCKS5 port pinned to one Wi-Fi network — ideal for API clients (like Bruno or Postman), CLI tools, or individual apps on other devices that need every request to use one network without maintaining a domain list.
+- **Port forwards:** click **+ Add port** and enter a server such as `db.dev.example.com:5432` (automatically shared with hotspot devices when **Share with other devices** is on).
+- **Share with other devices & QR code:** allows phones and laptops (iOS, Android, macOS, Windows) on this PC's Mobile hotspot to use the proxy, pinned ports, and forwards, displays a scannable QR code in Settings, and serves a built-in offline **Device setup page** at `http://192.168.137.1:8899`.
+- **Paste / Copy TOML:** click **Paste TOML** to import a `[proxy]` configuration straight from your clipboard, or **Copy TOML** to export and share it.
+- **App rules** from the **App & Website Rules** tab also apply to programs on this PC that use the proxy.
+
+The same settings in `%APPDATA%\wifi-switcheroo\config.toml`:
+
+```toml
+[proxy]
+enabled = true
+listen = "127.0.0.1:8899"
+# default_network = "Office"      # for everything without a route; Windows chooses when omitted
+
+[[proxy.route]]
+hosts = ["whatsapp"]              # built-in name for all WhatsApp domains
+network = "Office"
+
+[[proxy.route]]
+hosts = ["dev.example.com"]       # includes subdomains; the most specific route wins
+network = "Office-Dev"
+```
+
+Then set `127.0.0.1:8899` as the HTTP or SOCKS5 proxy of the app or of Windows, or use `http://127.0.0.1:8899/proxy.pac` as the setup script. With SOCKS5, let the proxy look up names (`socks5h`), because routes match on names.
+
+- **Order:** routes first, then the app and website rules above (only for programs on this PC), then `default_network`.
+- **Never the wrong network:** if the network of a route is not connected, the proxy joins it on an adapter that no other rule needs. If that is not possible, the connection fails.
+- **App switching pauses** while the proxy is on, because it would move an adapter away from its network. Apps that do not use the proxy follow the normal Windows route.
+- **Addresses and ports:** `hosts` also takes addresses and ranges (`10.20.0.0/16`), which match when the client asks for an address instead of a name. `ports = [5432, 3306]` limits a route to those ports, and can be used without `hosts`.
+- **IPv4 only.** SOCKS5 clients can also send UDP. HTTP proxies and `proxy.pac` only carry TCP.
+- **Trying it out:** `cargo run -p wifi-switcheroo -- --proxy [settings file]` runs only the proxy and prints where each connection goes.
+
+**Dedicated network ports.** Give a specific Wi-Fi network its own HTTP/SOCKS5 port so API clients or CLI tools on other laptops can point their built-in proxy setting at it:
+
+```toml
+[[proxy.port]]
+listen = "0.0.0.0:8900"
+network = "Office-Dev"
+```
+
+**Databases.** Most database tools cannot use a proxy. Give the database a port on this PC instead, and connect the tool to `127.0.0.1:15432` (or `192.168.137.1:15432` from another device when shared):
+
+```toml
+[[proxy.forward]]
+listen = "127.0.0.1:15432"
+to = "db.dev.example.com:5432"
+network = "Office-Dev"            # optional, the routes decide when omitted
+```
+
+**Phones and other computers.** Turn on Mobile hotspot in Windows, and allow its devices:
+
+```toml
+[proxy]
+enabled = true
+listen = "0.0.0.0:8899"
+clients = ["192.168.137.0/24"]    # everyone else is refused
+```
+
+On the other device, either open `http://192.168.137.1:8899` in a browser for the built-in setup page with 1-tap copy and iOS/Android/macOS/Windows steps, or set the automatic proxy URL of the hotspot Wi-Fi directly to `http://192.168.137.1:8899/proxy.pac`. Destinations with a route then use the proxy, and everything else uses the hotspot as usual.
+
+- The proxy cannot see which app runs on another device, so only routes apply to them.
+- Some apps ignore the proxy of the device. Their traffic, including WhatsApp calls, follows the normal Windows route of this PC. To send UDP through a route, the device needs an app that tunnels everything to a SOCKS5 proxy.
+- Windows Firewall asks for permission the first time.
+- Traffic from those devices reaches both networks as if it came from this PC, so check that your network allows that.
 ## Good to Know
 
 - **No stored passwords:** Wi-Fi Switcheroo only connects to profiles already saved in Windows. It never reads or stores Wi-Fi passwords.
 - **Safe switching:** it checks whether a target network is actually in range before switching, so it won't drop your current connection for an out-of-range SSID.
-- **Device-wide Wi-Fi:** because Windows shares one Wi-Fi adapter across the whole PC, switching networks briefly interrupts all apps.
+- **Device-wide Wi-Fi:** because Windows shares one Wi-Fi adapter across the whole PC, switching networks briefly interrupts all apps. The routing proxy avoids this if you have two adapters.
 - **Windows Location permission:** Windows requires Location access to expose Wi-Fi SSID details to desktop apps. If Location access is off, Wi-Fi Switcheroo shows a banner and notification with a direct link to the Windows Location settings page.
 - **Zero-idle overhead:** the background tray agent uses plain Win32 hooks and sleeps inside `GetMessageW` when idle; the GPUI settings window runs as a separate process that exits completely when closed.
 

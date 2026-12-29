@@ -192,6 +192,20 @@ fn create_shortcut(lnk: &Path, target: &Path) -> io::Result<()> {
 
 /// The page where the user can allow access to Wi-Fi details.
 pub fn open_location_settings() {
-    let page = HSTRING::from("ms-settings:privacy-location");
+    open_settings_page("ms-settings:privacy-location");
+}
+
+/// The page where the user can enter the address of an automatic proxy setup script.
+pub fn open_proxy_settings() {
+    open_settings_page("ms-settings:network-proxy");
+}
+
+/// The page where the user can turn on Mobile hotspot for other devices.
+pub fn open_hotspot_settings() {
+    open_settings_page("ms-settings:network-mobilehotspot");
+}
+
+fn open_settings_page(page: &str) {
+    let page = HSTRING::from(page);
     unsafe { ShellExecuteW(None, w!("open"), &page, None, None, SW_SHOWNORMAL) };
 }

@@ -1,8 +1,11 @@
 //! The settings window. Every change is saved and applied right away.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
     App, Bounds, Context, Div, ElementId, FocusHandle, FontWeight, KeyBinding, KeyDownEvent,
@@ -10,15 +13,20 @@ use gpui::{
     TitlebarOptions, Toggled, Window, WindowBounds, WindowOptions, actions, anchored, deferred,
     div, img, point, prelude::*, px, size,
 };
+use switcheroo_core::proxy::HOTSPOT_ADDRESS;
 use switcheroo_core::{
-    Appearance, Config, MAX_CHECK_SECONDS, MIN_CHECK_SECONDS, RecentApps, Rule, is_browser_path,
+    Appearance, Config, MAX_CHECK_SECONDS, MIN_CHECK_SECONDS, QrCode, RecentApps, Rule,
+    is_browser_path,
 };
 use switcheroo_platform::apps::{AppEntry, DiscoveredApps};
 use switcheroo_platform::icons::AppIcon;
+use switcheroo_platform::net;
 use switcheroo_platform::wifi::Wifi;
 use switcheroo_platform::{WifiError, apps, icons, shell, system};
 
 use crate::theme::{Theme, load_font};
+
+mod routes;
 
 actions!(settings, [FocusNext, FocusPrevious, CloseMenu]);
 
@@ -63,7 +71,7 @@ pub fn run() {
             KeyBinding::new("shift-tab", FocusPrevious, None),
             KeyBinding::new("escape", CloseMenu, None),
         ]);
-        let (bounds, min_size) = fitted_window_bounds(620., 600., 480., 380., cx);
+        let (bounds, min_size) = fitted_window_bounds(660., 600., 500., 380., cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(min_size),
@@ -81,6 +89,7 @@ pub fn run() {
                     if window.is_window_active() {
                         this.reload();
                         this.request_rule_icons(cx);
+                        this.probe_proxy(0, cx);
                         cx.notify();
                     }
                 })
@@ -98,11 +107,25 @@ pub fn run() {
                     this.commit_url_edit(cx);
                 })
                 .detach();
+                let edit_focus = cx.focus_handle();
+                cx.on_blur(&edit_focus, window, |this: &mut Settings, _window, cx| {
+                    this.commit_edit(cx);
+                })
+                .detach();
+                let test_focus = cx.focus_handle();
                 window.focus(&focus, cx);
-                let mut settings =
-                    Settings::new(load_font(cx), focus, search_focus, interval_focus, url_focus);
+                let mut settings = Settings::new(
+                    load_font(cx),
+                    focus,
+                    search_focus,
+                    interval_focus,
+                    url_focus,
+                    edit_focus,
+                    test_focus,
+                );
                 settings.request_rule_icons(cx);
                 settings.refresh_apps(cx);
+                settings.probe_proxy(0, cx);
                 settings
             })
         });
@@ -121,11 +144,36 @@ pub fn run() {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Apps,
+    Proxy,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProxyHealth {
+    Off,
+    Checking,
+    Running,
+    PortInUse,
+    Stopped,
+}
+
+#[derive(Clone)]
+pub(super) struct AdapterRow {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub network: Option<String>,
+    pub address: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Menu {
     Apps,
     BrowserApps,
     Network { rule: usize, slot: usize },
     AddFallback(usize),
+    ProxyNetwork(routes::Choice),
 }
 
 struct Settings {
@@ -134,13 +182,21 @@ struct Settings {
     search_focus: FocusHandle,
     interval_focus: FocusHandle,
     url_focus: FocusHandle,
+    edit_focus: FocusHandle,
+    test_focus: FocusHandle,
     config_file: PathBuf,
     recent_file: PathBuf,
     config: Config,
+    tab: Tab,
+    proxy_health: ProxyHealth,
     /// Display names, in the same order as the rules.
     names: Vec<SharedString>,
     networks: Vec<String>,
     connected: Option<String>,
+    /// The networks of all adapters. Scales dynamically with any number of Wi-Fi adapters.
+    live: Vec<String>,
+    adapters: usize,
+    adapter_list: Vec<AdapterRow>,
     discovered: DiscoveredApps,
     apps_loaded: bool,
     icons: HashMap<String, Option<Arc<RenderImage>>>,
@@ -153,6 +209,16 @@ struct Settings {
     url_edit: Option<(usize, String)>,
     /// True when `url_edit` is on a brand-new website rule so `Escape` cleanly removes it.
     url_edit_is_new: bool,
+    /// The open text box of the routing proxy.
+    edit: Option<routes::Edit>,
+    /// Live destination typed into the inline route tester.
+    test_input: String,
+    /// Cached QR code bitmap for the hotspot setup URL.
+    qr_cache: Option<(String, Arc<RenderImage>)>,
+    /// Feedback banner for Paste/Copy TOML actions `(is_ok, message)`.
+    toml_notice: Option<(bool, SharedString)>,
+    /// The button that copied something last.
+    copied: Option<String>,
     starts_with_system: bool,
     menu: Option<Menu>,
     problem: Option<SharedString>,
@@ -165,6 +231,8 @@ impl Settings {
         search_focus: FocusHandle,
         interval_focus: FocusHandle,
         url_focus: FocusHandle,
+        edit_focus: FocusHandle,
+        test_focus: FocusHandle,
     ) -> Self {
         let mut settings = Self {
             font,
@@ -172,12 +240,19 @@ impl Settings {
             search_focus,
             interval_focus,
             url_focus,
+            edit_focus,
+            test_focus,
             config_file: system::config_file(),
             recent_file: system::recent_apps_file(),
             config: Config::default(),
+            tab: Tab::Apps,
+            proxy_health: ProxyHealth::Off,
             names: Vec::new(),
             networks: Vec::new(),
             connected: None,
+            live: Vec::new(),
+            adapters: 0,
+            adapter_list: Vec::new(),
             discovered: DiscoveredApps::default(),
             apps_loaded: false,
             icons: HashMap::new(),
@@ -187,12 +262,61 @@ impl Settings {
             interval_fresh: false,
             url_edit: None,
             url_edit_is_new: false,
+            edit: None,
+            test_input: String::new(),
+            qr_cache: None,
+            toml_notice: None,
+            copied: None,
             starts_with_system: false,
             menu: None,
             problem: None,
         };
         settings.reload();
+        if settings.config.proxy.enabled {
+            settings.tab = Tab::Proxy;
+        }
         settings
+    }
+
+    fn is_live_network(&self, name: &str) -> bool {
+        self.live.iter().any(|live| live == name) || self.connected.as_deref() == Some(name)
+    }
+
+    fn update_qr(&mut self) {
+        let url = format!("http://{HOTSPOT_ADDRESS}:{}", self.config.proxy.listen.port());
+        if self.qr_cache.as_ref().is_some_and(|(cached, _)| cached == &url) {
+            return;
+        }
+        self.qr_cache = QrCode::encode(&url).and_then(|qr| {
+            let (width, height, rgba) = qr.to_rgba(4);
+            let buffer = image::RgbaImage::from_raw(width, height, rgba)?;
+            Some((url, Arc::new(RenderImage::new([image::Frame::new(buffer)]))))
+        });
+    }
+
+    pub(super) fn probe_proxy(&mut self, delay_ms: u64, cx: &mut Context<Self>) {
+        if !self.config.proxy.enabled {
+            self.proxy_health = ProxyHealth::Off;
+            return;
+        }
+        let port = self.config.proxy.listen.port();
+        self.proxy_health = ProxyHealth::Checking;
+        let job = cx.background_spawn(async move {
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            check_local_proxy(port)
+        });
+        cx.spawn(async move |this, cx| {
+            let health = job.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.config.proxy.enabled && this.config.proxy.listen.port() == port {
+                    this.proxy_health = health;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn reload(&mut self) {
@@ -216,8 +340,10 @@ impl Settings {
         self.interval_fresh = false;
         self.url_edit = None;
         self.url_edit_is_new = false;
+        self.edit = None;
         self.starts_with_system = system::starts_with_system();
         self.update_names();
+        self.update_qr();
     }
 
     fn refresh_apps(&mut self, cx: &mut Context<Self>) {
@@ -319,7 +445,63 @@ impl Settings {
         self.networks = wifi.profiles()?;
         self.networks.sort_by_key(|name| name.to_lowercase());
         self.connected = wifi.current()?.map(|connection| connection.profile);
+        let infos = wifi.adapter_info()?;
+        let ip_adapters = net::adapters().unwrap_or_default();
+        self.adapters = infos.len();
+        self.adapter_list = infos
+            .iter()
+            .enumerate()
+            .map(|(i, info)| {
+                let matched = ip_adapters.iter().find(|a| a.id == info.id);
+                let label = matched
+                    .map(|a| a.name.clone())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| format!("Wi-Fi {}", i + 1));
+                let address =
+                    matched.filter(|a| !a.address.is_link_local()).map(|a| a.address.to_string());
+                AdapterRow {
+                    id: info.id.clone(),
+                    label,
+                    description: info.description.clone(),
+                    network: info.connection.as_ref().map(|c| c.profile.clone()),
+                    address,
+                }
+            })
+            .collect();
+        self.live = infos.into_iter().filter_map(|info| Some(info.connection?.profile)).collect();
+        self.live.dedup();
         Ok(())
+    }
+
+    pub(super) fn connect_adapter(
+        &mut self,
+        index: usize,
+        profile: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(adapter) = self.adapter_list.get(index) else { return };
+        let id = adapter.id.clone();
+        self.menu = None;
+        self.problem = None;
+        let job = cx.background_spawn(async move {
+            let wifi = Wifi::open()?;
+            wifi.connect_on(&id, &profile)?;
+            std::thread::sleep(Duration::from_millis(1200));
+            Ok::<(), WifiError>(())
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = job.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = outcome {
+                    this.problem = Some(format!("Could not connect adapter: {error}.").into());
+                } else {
+                    let _ = this.load_networks();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn update_names(&mut self) {
@@ -340,10 +522,15 @@ impl Settings {
             Err(error) => Some(format!("Could not save the settings: {error}").into()),
         };
         self.update_names();
+        self.update_qr();
+        self.probe_proxy(220, cx);
         cx.notify();
     }
 
     fn toggle_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
+        if self.url_edit.is_some() {
+            self.commit_url_edit(cx);
+        }
         self.menu = if self.menu == Some(menu) { None } else { Some(menu) };
         if self.menu == Some(Menu::Apps) {
             self.app_query.clear();
@@ -892,7 +1079,7 @@ impl Settings {
                     .id("app-suggestions")
                     .flex()
                     .flex_col()
-                    .max_h(px(340.))
+                    .max_h(px(280.))
                     .overflow_y_scroll()
                     .when(!self.apps_loaded && total == 0, |list| {
                         list.child(
@@ -1061,7 +1248,7 @@ impl Settings {
             .enumerate()
             .map(|(i, network)| {
                 let chosen = network.clone();
-                let connected = self.connected.as_ref() == Some(network);
+                let connected = self.is_live_network(network);
                 let in_slot = existing.iter().position(|e| e == network);
                 menu_item(("network", i), theme)
                     .child(div().flex_1().min_w_0().truncate().child(network.clone()))
@@ -1112,7 +1299,13 @@ impl Settings {
     }
 
     fn header(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let subtitle = if self.config.proxy.enabled {
+            "Routing traffic across multiple Wi-Fi adapters at once."
+        } else {
+            "Automatic Wi-Fi switching per foreground app or browser site."
+        };
         div()
+            .flex_none()
             .flex()
             .items_center()
             .justify_between()
@@ -1123,68 +1316,228 @@ impl Settings {
                     .flex_col()
                     .gap(px(2.))
                     .child(div().text_lg().font_weight(FontWeight::BOLD).child("Wi-Fi Switcheroo"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted)
-                            .child("Automatic Wi-Fi switching per foreground app."),
-                    ),
+                    .child(div().text_xs().text_color(theme.muted).child(subtitle)),
             )
             .child(button("refresh", theme).child("Refresh").on_click(cx.listener(
                 |this, _, _, cx| {
                     this.reload();
                     this.refresh_apps(cx);
                     this.request_rule_icons(cx);
+                    this.probe_proxy(0, cx);
                     cx.notify();
                 },
             )))
     }
 
     fn status_bar(&self, theme: Theme) -> impl IntoElement + use<> {
-        let (pill_label, pill_bg, pill_border, pill_fg, ssid) = match &self.connected {
-            Some(name) => {
-                ("CONNECTED", theme.success_bg, theme.success, theme.success, name.as_str())
-            }
-            None => ("OFFLINE", theme.subtle, theme.divider, theme.muted, "No active Wi-Fi"),
+        let live_names: Vec<String> = if !self.live.is_empty() {
+            self.live.clone()
+        } else {
+            self.connected.iter().cloned().collect()
         };
-        let saved = format!(
-            "{} saved profile{}",
-            self.networks.len(),
-            if self.networks.len() == 1 { "" } else { "s" }
-        );
+        let online = !live_names.is_empty();
+        let proxy = &self.config.proxy;
+        let saved = format!("{} saved", self.networks.len(),);
         card(theme).child(
             row(theme, true)
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(6.))
-                        .px(px(8.))
-                        .py(px(3.))
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(pill_border)
-                        .bg(pill_bg)
-                        .child(div().size(px(7.)).rounded_full().bg(pill_fg))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(pill_fg)
-                                .child(pill_label),
+                .flex_wrap()
+                .gap_2()
+                .when(!online, |r| {
+                    r.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(theme.divider)
+                            .bg(theme.subtle)
+                            .child(div().size(px(7.)).rounded_full().bg(theme.muted))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted)
+                                    .child("OFFLINE"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted)
+                            .child("No active Wi-Fi"),
+                    )
+                })
+                .when(online, |r| {
+                    r.child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.))
+                            .children(live_names.into_iter().map(|name| {
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(theme.success)
+                                    .bg(theme.success_bg)
+                                    .child(div().size(px(7.)).rounded_full().bg(theme.success))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.success)
+                                            .child(name),
+                                    )
+                            })),
+                    )
+                })
+                .when(proxy.enabled, |r| {
+                    let (label, bg, border, fg) = match self.proxy_health {
+                        ProxyHealth::Running => (
+                            format!("PROXY :{} LIVE", proxy.listen.port()),
+                            theme.success_bg,
+                            theme.success,
+                            theme.success,
                         ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(ssid.to_owned()),
-                )
+                        ProxyHealth::PortInUse => (
+                            format!("PORT :{} IN USE", proxy.listen.port()),
+                            theme.error_bg,
+                            theme.error,
+                            theme.error,
+                        ),
+                        ProxyHealth::Stopped => (
+                            "PROXY STOPPED".to_owned(),
+                            theme.warning_bg,
+                            theme.warning,
+                            theme.warning,
+                        ),
+                        ProxyHealth::Checking | ProxyHealth::Off => (
+                            format!("PROXY :{}", proxy.listen.port()),
+                            theme.subtle,
+                            theme.border,
+                            theme.text,
+                        ),
+                    };
+                    r.child(badge(label, bg, border, fg))
+                })
+                .when(proxy.enabled && proxy.is_shared(), |r| {
+                    r.child(badge("HOTSPOT", theme.subtle, theme.border, theme.text))
+                })
                 .child(badge(saved, theme.subtle, theme.divider, theme.muted)),
         )
+    }
+
+    fn mode_tabs(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let apps_selected = self.tab == Tab::Apps;
+        let proxy_selected = self.tab == Tab::Proxy;
+        let proxy_on = self.config.proxy.enabled;
+        let rules_count = self.config.rules.len();
+        let tab_item = |id: &'static str, selected: bool| {
+            let base = div()
+                .id(id)
+                .role(Role::Button)
+                .aria_selected(selected)
+                .tab_index(0)
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .h(px(32.))
+                .px_3()
+                .rounded(px(4.))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .focus_visible(move |style| style.border_1().border_color(theme.text));
+            if selected {
+                base.bg(theme.accent).text_color(theme.on_accent)
+            } else {
+                base.text_color(theme.muted)
+                    .hover(move |style| style.bg(theme.hover).text_color(theme.text))
+            }
+        };
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .p(px(4.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.subtle)
+            .child(
+                tab_item("tab-apps", apps_selected)
+                    .child("App & Website Rules")
+                    .when(rules_count > 0, |t| {
+                        t.child(
+                            div()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .bg(if apps_selected { theme.accent_hover } else { theme.card })
+                                .text_color(if apps_selected {
+                                    theme.on_accent
+                                } else {
+                                    theme.muted
+                                })
+                                .child(rules_count.to_string()),
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.commit_edit(cx);
+                        this.menu = None;
+                        this.tab = Tab::Apps;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                tab_item("tab-proxy", proxy_selected)
+                    .when(proxy_on, |t| {
+                        t.child(div().size(px(7.)).flex_none().rounded_full().bg(theme.success))
+                    })
+                    .child("Multi-Wi-Fi Proxy")
+                    .when(self.adapters > 1, |t| {
+                        t.child(
+                            div()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .bg(if proxy_selected { theme.accent_hover } else { theme.card })
+                                .text_color(if proxy_selected {
+                                    theme.on_accent
+                                } else {
+                                    theme.muted
+                                })
+                                .child(format!("{}x", self.adapters)),
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.commit_url_edit(cx);
+                        this.menu = None;
+                        this.tab = Tab::Proxy;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })),
+            )
     }
 
     fn rule_row(
@@ -1207,7 +1560,7 @@ impl Settings {
             .url
             .as_deref()
             .filter(|u| !u.trim().is_empty())
-            .map(|u| format!("URL: {u}"))
+            .map(str::to_owned)
             .unwrap_or_else(|| "Any URL (click to filter)".to_owned());
         let has_url = rule.url.as_deref().is_some_and(|u| !u.trim().is_empty());
         let add_fallback_menu = (self.menu == Some(Menu::AddFallback(index)))
@@ -1217,7 +1570,7 @@ impl Settings {
             .iter()
             .enumerate()
             .map(|(slot, net)| {
-                let is_live = self.connected.as_deref() == Some(net.as_str());
+                let is_live = self.is_live_network(net);
                 let slot_missing =
                     !self.networks.is_empty() && !self.networks.iter().any(|n| n == net);
                 let menu = (self.menu == Some(Menu::Network { rule: index, slot }))
@@ -1342,197 +1695,255 @@ impl Settings {
             })
             .collect();
 
-        row(theme, index == 0)
-            .items_start()
-            .child(self.app_icon_box(Path::new(&rule.app), &name, false, false, theme))
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .when(index > 0, |row| row.border_t_1().border_color(theme.divider))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
+                    .items_start()
+                    .gap_3()
+                    .min_w_0()
+                    .child(self.app_icon_box(Path::new(&rule.app), &name, false, false, theme))
                     .child(
-                        div().truncate().text_xs().text_color(theme.muted).child(rule.app.clone()),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.muted)
+                                    .child(rule.app.clone()),
+                            )
+                            .when(any_missing, |col| {
+                                col.child(div().pt(px(2.)).flex().child(badge(
+                                    "Profile missing in Windows",
+                                    theme.warning_bg,
+                                    theme.warning,
+                                    theme.warning,
+                                )))
+                            }),
                     )
-                    .when(is_browser, |col| {
-                        let url_control = if let Some(draft) = editing_url {
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .w(px(204.))
+                            .children(network_slots)
+                            .when(can_add_fallback || has_fallbacks, |col| {
+                                col.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .pt(px(2.))
+                                        .when(can_add_fallback, |bar| {
+                                            bar.child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .id(("add-fallback", index))
+                                                            .px(px(6.))
+                                                            .py(px(1.))
+                                                            .rounded(px(4.))
+                                                            .border_1()
+                                                            .border_color(theme.divider)
+                                                            .bg(theme.card)
+                                                            .text_xs()
+                                                            .text_color(theme.muted)
+                                                            .whitespace_nowrap()
+                                                            .cursor_pointer()
+                                                            .hover(move |s| {
+                                                                s.border_color(theme.border)
+                                                                    .bg(theme.hover)
+                                                                    .text_color(theme.text)
+                                                            })
+                                                            .child("+ Fallback Wi-Fi")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.toggle_menu(
+                                                                        Menu::AddFallback(index),
+                                                                        window,
+                                                                        cx,
+                                                                    )
+                                                                },
+                                                            )),
+                                                    )
+                                                    .children(add_fallback_menu),
+                                            )
+                                        })
+                                        .when(has_fallbacks, |bar| {
+                                            bar.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted)
+                                                    .truncate()
+                                                    .child("else: current"),
+                                            )
+                                        }),
+                                )
+                            }),
+                    )
+                    .child(
+                        plain_button(("remove", index), theme)
+                            .flex_none()
+                            .aria_label(format!("Remove the rule for {name}"))
+                            .border_color(theme.divider)
+                            .bg(theme.card)
+                            .text_color(theme.muted)
+                            .hover(move |style| {
+                                style
+                                    .border_color(theme.error)
+                                    .bg(theme.error_bg)
+                                    .text_color(theme.error)
+                            })
+                            .child("Remove")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some((edit_idx, _)) = this.url_edit {
+                                    if edit_idx == index {
+                                        this.url_edit = None;
+                                        this.url_edit_is_new = false;
+                                    } else {
+                                        this.commit_url_edit(cx);
+                                    }
+                                }
+                                if index < this.config.rules.len() {
+                                    this.config.rules.remove(index);
+                                    this.save(cx);
+                                }
+                            })),
+                    ),
+            )
+            .when(is_browser, |item| {
+                let url_control = if let Some(draft) = editing_url {
+                    div()
+                        .id(("url-input", index))
+                        .role(Role::TextInput)
+                        .aria_label("URL or domain filter")
+                        .tab_index(0)
+                        .track_focus(&self.url_focus)
+                        .on_key_down(cx.listener(Self::handle_url_key))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            window.focus(&this.url_focus, cx);
+                        }))
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(26.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .overflow_hidden()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(theme.accent)
+                        .bg(theme.card)
+                        .text_xs()
+                        .cursor_text()
+                        .child(
                             div()
-                                .id(("url-input", index))
-                                .role(Role::TextInput)
-                                .aria_label("URL or domain filter")
-                                .tab_index(0)
-                                .track_focus(&self.url_focus)
-                                .on_key_down(cx.listener(Self::handle_url_key))
                                 .flex_1()
                                 .min_w_0()
-                                .h(px(24.))
-                                .px(px(7.))
-                                .flex()
-                                .items_center()
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(theme.accent)
-                                .bg(theme.card)
-                                .text_xs()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .text_color(if draft.is_empty() { theme.muted } else { theme.text })
-                                .cursor_text()
                                 .child(if draft.is_empty() {
                                     "e.g. staging.example.com or *.internal|".to_owned()
                                 } else {
                                     format!("{draft}|")
-                                })
-                                .into_any_element()
-                        } else {
+                                }),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .id(("url-chip", index))
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(26.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .overflow_hidden()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(if has_url { theme.border } else { theme.divider })
+                        .bg(if has_url { theme.subtle } else { theme.card })
+                        .text_xs()
+                        .font_weight(if has_url { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                        .text_color(if has_url { theme.text } else { theme.muted })
+                        .cursor_pointer()
+                        .hover(move |s| s.border_color(theme.border).text_color(theme.text))
+                        .child(div().flex_1().min_w_0().truncate().child(url_label))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_url_edit(index, false, window, cx);
+                        }))
+                        .into_any_element()
+                };
+                item.child(
+                    div()
+                        .pl(px(44.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
                             div()
-                                .id(("url-chip", index))
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(if has_url { theme.border } else { theme.divider })
-                                .bg(if has_url { theme.subtle } else { theme.card })
+                                .flex_none()
                                 .text_xs()
-                                .font_weight(if has_url {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if has_url { theme.text } else { theme.muted })
-                                .cursor_pointer()
-                                .hover(move |s| s.border_color(theme.border).text_color(theme.text))
-                                .truncate()
-                                .child(url_label)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.start_url_edit(index, false, window, cx);
-                                }))
-                                .into_any_element()
-                        };
-                        col.child(
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.muted)
+                                .whitespace_nowrap()
+                                .child("URL"),
+                        )
+                        .child(url_control)
+                        .child(
                             div()
-                                .pt(px(3.))
+                                .id(("add-url-rule", index))
+                                .flex_none()
+                                .h(px(26.))
+                                .px(px(8.))
                                 .flex()
                                 .items_center()
-                                .gap(px(6.))
-                                .child(url_control)
-                                .child(
-                                    div()
-                                        .id(("add-url-rule", index))
-                                        .flex_none()
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded(px(4.))
-                                        .border_1()
-                                        .border_color(theme.divider)
-                                        .bg(theme.card)
-                                        .text_xs()
-                                        .text_color(theme.muted)
-                                        .cursor_pointer()
-                                        .hover(move |s| {
-                                            s.border_color(theme.border)
-                                                .bg(theme.hover)
-                                                .text_color(theme.text)
-                                        })
-                                        .child("+ URL rule")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.add_browser_url_rule(index, window, cx);
-                                        })),
-                                ),
-                        )
-                    })
-                    .when(any_missing, |col| {
-                        col.child(div().pt(px(2.)).flex().child(badge(
-                            "Profile missing in Windows",
-                            theme.warning_bg,
-                            theme.warning,
-                            theme.warning,
-                        )))
-                    }),
-            )
-            .child(div().flex().flex_col().gap(px(4.)).w(px(214.)).children(network_slots).when(
-                can_add_fallback || has_fallbacks,
-                |col| {
-                    col.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .pt(px(2.))
-                            .when(can_add_fallback, |bar| {
-                                bar.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .id(("add-fallback", index))
-                                                .px(px(6.))
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .border_1()
-                                                .border_color(theme.divider)
-                                                .bg(theme.card)
-                                                .text_xs()
-                                                .text_color(theme.muted)
-                                                .cursor_pointer()
-                                                .hover(move |s| {
-                                                    s.border_color(theme.border)
-                                                        .bg(theme.hover)
-                                                        .text_color(theme.text)
-                                                })
-                                                .child("+ Fallback Wi-Fi")
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.toggle_menu(
-                                                            Menu::AddFallback(index),
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    },
-                                                )),
-                                        )
-                                        .children(add_fallback_menu),
-                                )
-                            })
-                            .when(has_fallbacks, |bar| {
-                                bar.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted)
-                                        .truncate()
-                                        .child("else: current"),
-                                )
-                            }),
-                    )
-                },
-            ))
-            .child(
-                plain_button(("remove", index), theme)
-                    .aria_label(format!("Remove the rule for {name}"))
-                    .border_color(theme.divider)
-                    .bg(theme.card)
-                    .text_color(theme.muted)
-                    .hover(move |style| {
-                        style.border_color(theme.error).bg(theme.error_bg).text_color(theme.error)
-                    })
-                    .child("Remove")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some((edit_idx, _)) = this.url_edit {
-                            if edit_idx == index {
-                                this.url_edit = None;
-                                this.url_edit_is_new = false;
-                            } else {
-                                this.commit_url_edit(cx);
-                            }
-                        }
-                        if index < this.config.rules.len() {
-                            this.config.rules.remove(index);
-                            this.save(cx);
-                        }
-                    })),
-            )
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(theme.divider)
+                                .bg(theme.card)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.muted)
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .hover(move |s| {
+                                    s.border_color(theme.border)
+                                        .bg(theme.hover)
+                                        .text_color(theme.text)
+                                })
+                                .child("+ URL rule")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.add_browser_url_rule(index, window, cx);
+                                })),
+                        ),
+                )
+            })
     }
 
     fn rules(
@@ -1549,6 +1960,7 @@ impl Settings {
         let browser_menu =
             (self.menu == Some(Menu::BrowserApps)).then(|| floating(self.browser_menu(theme, cx)));
         div()
+            .flex_none()
             .flex()
             .flex_col()
             .gap_3()
@@ -1734,7 +2146,7 @@ impl Settings {
                 },
             ))
         });
-        div().flex().flex_col().gap_3().child(heading("General", "", theme)).child(
+        div().flex_none().flex().flex_col().gap_3().child(heading("General", "", theme)).child(
             card(theme)
                 .child(
                     row(theme, true)
@@ -1825,47 +2237,77 @@ impl Render for Settings {
                 cx.notify();
             }))
             .child(
-                div()
-                    .id("page")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .p_6()
-                    .flex()
-                    .flex_col()
-                    .gap_5()
-                    .child(self.header(theme, cx))
-                    .child(self.status_bar(theme))
-                    .children(self.problem.clone().map(|problem| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(theme.error)
-                            .bg(theme.error_bg)
-                            .shadow(theme.colored_shadow(theme.error, 3.))
-                            .child(
-                                row(theme, true)
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.error)
-                                            .child(problem),
-                                    )
-                                    .when(location_off, |row| {
-                                        row.child(
-                                            button("location", theme)
-                                                .child("Open settings")
-                                                .on_click(|_, _, _| {
-                                                    system::open_location_settings()
-                                                }),
+                div().id("page").size_full().overflow_y_scroll().child(
+                    div()
+                        .w_full()
+                        .p_6()
+                        .flex()
+                        .flex_col()
+                        .gap_5()
+                        .child(self.header(theme, cx))
+                        .child(self.status_bar(theme))
+                        .child(self.mode_tabs(theme, cx))
+                        .children(self.problem.clone().map(|problem| {
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_col()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(theme.error)
+                                .bg(theme.error_bg)
+                                .shadow(theme.colored_shadow(theme.error, 3.))
+                                .child(
+                                    row(theme, true)
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.error)
+                                                .child(problem),
                                         )
-                                    }),
+                                        .when(location_off, |row| {
+                                            row.child(
+                                                button("location", theme)
+                                                    .flex_none()
+                                                    .child("Open settings")
+                                                    .on_click(|_, _, _| {
+                                                        system::open_location_settings()
+                                                    }),
+                                            )
+                                        }),
+                                )
+                        }))
+                        .when(self.tab == Tab::Apps && self.config.proxy.enabled, |page| {
+                            page.child(
+                                card(theme).child(
+                                    row(theme, true)
+                                        .bg(theme.subtle)
+                                        .child(setting(
+                                            "Multi-Wi-Fi proxy is active",
+                                            "Whole-PC switching is paused. Rules below apply to local apps using the proxy.",
+                                            theme,
+                                        ))
+                                        .child(
+                                            button("jump-proxy", theme)
+                                                .flex_none()
+                                                .child("Proxy settings")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.tab = Tab::Proxy;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
                             )
-                    }))
-                    .child(self.rules(theme, window, cx))
-                    .child(self.general(theme, window, cx)),
+                        })
+                        .when(self.tab == Tab::Apps, |page| {
+                            page.child(self.rules(theme, window, cx))
+                                .child(self.general(theme, window, cx))
+                        })
+                        .when(self.tab == Tab::Proxy, |page| {
+                            page.child(self.routing(theme, window, cx))
+                        }),
+                ),
             )
             // Catches the click that closes an open menu.
             .when(self.menu.is_some(), |page| {
@@ -1913,6 +2355,7 @@ fn caption_text(text: &'static str, theme: Theme) -> Div {
 
 fn caption(text: &'static str, theme: Theme) -> Div {
     div()
+        .flex_none()
         .px_2()
         .py_1()
         .text_xs()
@@ -1938,11 +2381,13 @@ fn badge(
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
+        .whitespace_nowrap()
         .child(label.into())
 }
 
 fn card(theme: Theme) -> Div {
     div()
+        .flex_none()
         .flex()
         .flex_col()
         .rounded(px(6.))
@@ -1954,6 +2399,7 @@ fn card(theme: Theme) -> Div {
 
 fn row(theme: Theme, first: bool) -> Div {
     div()
+        .flex_none()
         .flex()
         .items_center()
         .gap_3()
@@ -1993,6 +2439,7 @@ fn segment(
         .rounded(px(4.))
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
         .cursor_pointer()
         .focus_visible(move |style| style.border_1().border_color(theme.text))
         .child(label);
@@ -2033,6 +2480,7 @@ fn plain_button(id: impl Into<ElementId>, theme: Theme) -> Stateful<Div> {
         .rounded(px(5.))
         .border_1()
         .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
         .cursor_pointer()
         .focus_visible(move |style| style.border_color(theme.text))
 }
@@ -2145,4 +2593,20 @@ fn icon_cache_key(path: &Path) -> String {
 fn to_render_image(icon: AppIcon) -> Option<Arc<RenderImage>> {
     let buffer = image::RgbaImage::from_raw(icon.width, icon.height, icon.bgra)?;
     Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
+}
+
+fn check_local_proxy(port: u16) -> ProxyHealth {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(250)) else {
+        return ProxyHealth::Stopped;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    if stream.write_all(b"GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").is_err() {
+        return ProxyHealth::PortInUse;
+    }
+    let mut buf = [0u8; 512];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    let reply = String::from_utf8_lossy(&buf[..n]);
+    if reply.contains("FindProxyForURL") { ProxyHealth::Running } else { ProxyHealth::PortInUse }
 }
