@@ -1,3 +1,5 @@
 /target
 # Holds a folder path that is different on every computer.
 /.cargo/config.toml
+# Left behind when Linux cargo reads the Windows path in that file.
+/*wifi-switcheroo-build/

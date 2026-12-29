@@ -25,6 +25,16 @@ fn check(code: u32) -> Result<(), WifiError> {
     }
 }
 
+/// One detected Wi-Fi adapter and its current connection, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterInfo {
+    /// Uppercase GUID without braces, matching `net::Adapter::id`.
+    pub id: String,
+    /// Hardware description from Windows, such as `Realtek RTL8188EU...`.
+    pub description: String,
+    pub connection: Option<Connection>,
+}
+
 /// Memory handed out by the WLAN API, freed on drop.
 struct WlanMemory<T>(*mut T);
 
@@ -49,7 +59,7 @@ impl Wifi {
     }
 
     /// Looked up on every call, because adapters can be plugged in or removed.
-    fn adapter(&self) -> Result<GUID, WifiError> {
+    fn adapters(&self) -> Result<Vec<WLAN_INTERFACE_INFO>, WifiError> {
         let mut raw = ptr::null_mut();
         check(unsafe { WlanEnumInterfaces(self.handle, None, &mut raw) })?;
         let list = WlanMemory(raw);
@@ -60,6 +70,12 @@ impl Wifi {
                 (*list.0).dwNumberOfItems as usize,
             )
         };
+        Ok(adapters.to_vec())
+    }
+
+    /// The adapter that foreground switching works with.
+    fn adapter(&self) -> Result<GUID, WifiError> {
+        let adapters = self.adapters()?;
         adapters
             .iter()
             .find(|a| a.isState == wlan_interface_state_connected)
@@ -70,13 +86,47 @@ impl Wifi {
 
     /// The current network, or `None` when not connected.
     pub fn current(&self) -> Result<Option<Connection>, WifiError> {
-        let adapter = self.adapter()?;
+        self.connection(&self.adapter()?)
+    }
+
+    /// Every Wi-Fi adapter, by the same id as `net::Adapter`, and what it is connected to.
+    pub fn links(&self) -> Result<Vec<(String, Option<Connection>)>, WifiError> {
+        self.adapters()?
+            .iter()
+            .map(|a| Ok((format!("{:?}", a.InterfaceGuid), self.connection(&a.InterfaceGuid)?)))
+            .collect()
+    }
+
+    /// Every detected Wi-Fi adapter with its description and current connection.
+    pub fn adapter_info(&self) -> Result<Vec<AdapterInfo>, WifiError> {
+        self.adapters()?
+            .iter()
+            .map(|a| {
+                Ok(AdapterInfo {
+                    id: format!("{:?}", a.InterfaceGuid),
+                    description: from_wide(&a.strInterfaceDescription),
+                    connection: self.connection(&a.InterfaceGuid)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Turns an id from `links` back into an adapter.
+    fn by_id(&self, id: &str) -> Result<GUID, WifiError> {
+        self.adapters()?
+            .iter()
+            .map(|a| a.InterfaceGuid)
+            .find(|guid| format!("{guid:?}") == id)
+            .ok_or(WifiError::NoAdapter)
+    }
+
+    fn connection(&self, adapter: &GUID) -> Result<Option<Connection>, WifiError> {
         let mut size = 0;
         let mut raw = ptr::null_mut();
         let code = unsafe {
             WlanQueryInterface(
                 self.handle,
-                &adapter,
+                adapter,
                 wlan_intf_opcode_current_connection,
                 None,
                 &mut size,
@@ -133,19 +183,33 @@ impl Wifi {
 
     /// Starts looking for networks. Takes a few seconds in the background.
     pub fn scan(&self) -> Result<(), WifiError> {
-        let adapter = self.adapter()?;
-        check(unsafe { WlanScan(self.handle, &adapter, None, None, None) })
+        self.start_scan(&self.adapter()?)
+    }
+
+    pub fn scan_on(&self, id: &str) -> Result<(), WifiError> {
+        self.start_scan(&self.by_id(id)?)
+    }
+
+    fn start_scan(&self, adapter: &GUID) -> Result<(), WifiError> {
+        check(unsafe { WlanScan(self.handle, adapter, None, None, None) })
     }
 
     /// Names of the saved networks that are in range, as of the last scan.
     /// Hidden networks do not announce themselves, so those are always included.
     pub fn in_range(&self) -> Result<Vec<String>, WifiError> {
-        let adapter = self.adapter()?;
+        self.available(&self.adapter()?)
+    }
+
+    pub fn in_range_on(&self, id: &str) -> Result<Vec<String>, WifiError> {
+        self.available(&self.by_id(id)?)
+    }
+
+    fn available(&self, adapter: &GUID) -> Result<Vec<String>, WifiError> {
         let mut raw = ptr::null_mut();
         check(unsafe {
             WlanGetAvailableNetworkList(
                 self.handle,
-                &adapter,
+                adapter,
                 WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_MANUAL_HIDDEN_PROFILES,
                 None,
                 &mut raw,
@@ -170,7 +234,14 @@ impl Wifi {
 
     /// Starts connecting to a saved network. Returns before the connection is up.
     pub fn connect(&self, profile: &str) -> Result<(), WifiError> {
-        let adapter = self.adapter()?;
+        self.start_connecting(&self.adapter()?, profile)
+    }
+
+    pub fn connect_on(&self, id: &str, profile: &str) -> Result<(), WifiError> {
+        self.start_connecting(&self.by_id(id)?, profile)
+    }
+
+    fn start_connecting(&self, adapter: &GUID, profile: &str) -> Result<(), WifiError> {
         let name = HSTRING::from(profile);
         let parameters = WLAN_CONNECTION_PARAMETERS {
             wlanConnectionMode: wlan_connection_mode_profile,
@@ -180,7 +251,7 @@ impl Wifi {
             dot11BssType: dot11_BSS_type_any,
             dwFlags: 0,
         };
-        check(unsafe { WlanConnect(self.handle, &adapter, &parameters, None) })
+        check(unsafe { WlanConnect(self.handle, adapter, &parameters, None) })
     }
 }
 
