@@ -55,6 +55,16 @@ pub struct PinnedPort {
     pub network: String,
 }
 
+/// Result of testing a destination against the proxy's routes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteMatch {
+    pub host: String,
+    pub port: u16,
+    pub network: Option<String>,
+    /// Short explanation such as `"matched *.dev.example.com"`, `"default"`, or `"Windows decides"`.
+    pub reason: String,
+}
+
 /// Sends some destinations through one saved Wi-Fi network.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Route {
@@ -396,14 +406,59 @@ impl ProxyConfig {
 
     /// The network of the most specific route for this destination.
     fn network_for(&self, host: &str, port: u16) -> Option<&str> {
+        self.best_route(host, port).map(|(route, _)| route.network.as_str())
+    }
+
+    fn best_route(&self, host: &str, port: u16) -> Option<(&Route, String)> {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         self.routes
             .iter()
             // `max_by_key` returns the last of equals; the first rule should win.
             .rev()
-            .filter_map(|route| Some((route.matched(&host, port)?, &*route.network)))
-            .max_by_key(|(score, _)| *score)
-            .map(|(_, network)| network)
+            .filter_map(|route| {
+                let (score, matched_by) = route.matched_detail(&host, port)?;
+                Some((score, route, matched_by))
+            })
+            .max_by_key(|(score, _, _)| *score)
+            .map(|(_, route, matched_by)| (route, matched_by))
+    }
+
+    /// Explains which Wi-Fi network a user-typed URL, domain, IP, or `host:port` will use.
+    pub fn explain(&self, input: &str) -> Option<RouteMatch> {
+        let raw = input.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let (default_port, after_scheme) = match raw.split_once("://") {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => (80u16, rest),
+            Some((_, rest)) => (443u16, rest),
+            None => (443u16, raw),
+        };
+        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("").trim();
+        let (host, port) = split_host(authority, Some(default_port))?;
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            return None;
+        }
+        if let Some((route, matched_by)) = self.best_route(&host, port) {
+            return Some(RouteMatch {
+                host,
+                port,
+                network: Some(route.network.clone()),
+                reason: format!("matched {matched_by}"),
+            });
+        }
+        match &self.default_network {
+            Some(network) => Some(RouteMatch {
+                host,
+                port,
+                network: Some(network.clone()),
+                reason: "default network".into(),
+            }),
+            None => {
+                Some(RouteMatch { host, port, network: None, reason: "Windows decides".into() })
+            }
+        }
     }
 
     /// A script that tells other devices which destinations go to the proxy at `address`.
@@ -450,6 +505,56 @@ impl ProxyConfig {
             "  return \"DIRECT\";\n}\n"
         });
         script
+    }
+
+    /// Exports this proxy configuration as a ready-to-share `[proxy]` TOML block.
+    pub fn to_toml_snippet(&self) -> Result<String, String> {
+        #[derive(Serialize)]
+        struct Wrapper<'a> {
+            proxy: &'a ProxyConfig,
+        }
+        toml::to_string_pretty(&Wrapper { proxy: self }).map_err(|e| e.to_string())
+    }
+
+    /// Parses a pasted TOML snippet — either a `[proxy]` section (or full config file)
+    /// or bare proxy fields — and validates its targets and ports.
+    pub fn from_toml_snippet(text: &str) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Wrapper {
+            proxy: ProxyConfig,
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("Clipboard is empty. Copy a [proxy] TOML snippet first.".into());
+        }
+        let parsed = match toml::from_str::<Wrapper>(trimmed) {
+            Ok(wrapper) => wrapper.proxy,
+            Err(wrapped_err) => toml::from_str::<ProxyConfig>(trimmed)
+                .map_err(|_| format!("Invalid TOML: {wrapped_err}"))?,
+        };
+        if parsed.listen.port() == 0 {
+            return Err("Proxy listen port cannot be 0.".into());
+        }
+        for pinned in &parsed.ports {
+            if pinned.listen.port() == 0 {
+                return Err("Dedicated port cannot be 0.".into());
+            }
+            if pinned.network.trim().is_empty() {
+                return Err("Every dedicated port must name a Wi-Fi network.".into());
+            }
+        }
+        for forward in &parsed.forwards {
+            if forward.listen.port() == 0 {
+                return Err("Port forward listen port cannot be 0.".into());
+            }
+            let Some((_, port)) = forward.target() else {
+                return Err(format!("Forward target `{}` must be host:port.", forward.to));
+            };
+            if port == 0 {
+                return Err(format!("Forward target `{}` has port 0.", forward.to));
+            }
+        }
+        Ok(parsed)
     }
 
     /// A lightweight offline-ready setup page served at `/` on the proxy port so phones
@@ -630,20 +735,25 @@ fn escape_html(text: &str) -> String {
 }
 
 impl Route {
-    /// How specific the match is. The host counts first, then whether the port is named.
-    fn matched(&self, host: &str, port: u16) -> Option<(usize, bool)> {
+    /// How specific the match is, plus the winning pattern/port label for diagnostics.
+    fn matched_detail(&self, host: &str, port: u16) -> Option<((usize, bool), String)> {
         if self.hosts.is_empty() && self.ports.is_empty() {
             return None;
         }
         if !self.ports.is_empty() && !self.ports.contains(&port) {
             return None;
         }
-        let host = if self.hosts.is_empty() {
-            0
-        } else {
-            1 + self.hosts.iter().filter_map(|pattern| matched(pattern, host)).max()?
-        };
-        Some((host, !self.ports.is_empty()))
+        if self.hosts.is_empty() {
+            return Some(((0, true), format!(":{port}")));
+        }
+        let (len, pattern) = self
+            .hosts
+            .iter()
+            .filter_map(|pattern| Some((matched(pattern, host)?, pattern.as_str())))
+            .max_by_key(|(len, _)| *len)?;
+        let label =
+            if self.ports.is_empty() { pattern.to_owned() } else { format!("{pattern} :{port}") };
+        Some(((1 + len, !self.ports.is_empty()), label))
     }
 }
 impl Config {
@@ -996,6 +1106,66 @@ mod tests {
         assert!(page.contains("192.168.137.1:15432"));
         assert_eq!(parse_http(b"GET / HTTP/1.1\r\n\r\n"), Some(Request::SetupPage));
         assert_eq!(parse_http(b"GET /setup?x=1 HTTP/1.1\r\n\r\n"), Some(Request::SetupPage));
+    }
+
+    #[test]
+    fn explains_destination_matches() {
+        let mut config = config();
+        config.proxy.default_network = Some("Office".into());
+        config.proxy.routes.push(Route::new(":5432, :3306", "Dev".into()).unwrap());
+
+        let m = config.proxy.explain("https://api.dev.corp.example/v1/users").unwrap();
+        assert_eq!(m.network.as_deref(), Some("Dev"));
+        assert_eq!(m.reason, "matched *.dev.corp.example");
+
+        let m = config.proxy.explain("web.whatsapp.com").unwrap();
+        assert_eq!(m.network.as_deref(), Some("Office"));
+        assert_eq!(m.reason, "matched whatsapp");
+
+        let m = config.proxy.explain("10.20.1.7:5432").unwrap();
+        assert_eq!(m.network.as_deref(), Some("Dev"));
+        assert_eq!(m.reason, "matched :5432");
+
+        let m = config.proxy.explain("https://example.org").unwrap();
+        assert_eq!(m.network.as_deref(), Some("Office"));
+        assert_eq!(m.reason, "default network");
+
+        config.proxy.default_network = None;
+        let m = config.proxy.explain("example.org").unwrap();
+        assert_eq!(m.network, None);
+        assert_eq!(m.reason, "Windows decides");
+        assert!(config.proxy.explain("   ").is_none());
+    }
+
+    #[test]
+    fn imports_and_exports_toml_snippets() {
+        let mut original = ProxyConfig {
+            enabled: true,
+            default_network: Some("Office".into()),
+            ..ProxyConfig::default()
+        };
+        original.set_shared(true);
+        original.routes.push(Route::new("whatsapp", "Office".into()).unwrap());
+        original.add_pinned_port("Dev".into()).unwrap();
+        original.add_forward("db.example.com:5432", "Dev".into()).unwrap();
+
+        let snippet = original.to_toml_snippet().unwrap();
+        assert!(snippet.contains("[proxy]"));
+        assert_eq!(ProxyConfig::from_toml_snippet(&snippet).unwrap(), original);
+
+        // Bare body without [proxy] header also works.
+        let bare = "enabled = true\nlisten = \"0.0.0.0:8899\"\nclients = [\"192.168.137.0/24\"]\n";
+        let parsed = ProxyConfig::from_toml_snippet(bare).unwrap();
+        assert!(parsed.enabled && parsed.is_shared());
+
+        assert!(ProxyConfig::from_toml_snippet("").is_err());
+        assert!(ProxyConfig::from_toml_snippet("not = [valid").is_err());
+        assert!(
+            ProxyConfig::from_toml_snippet(
+                "[proxy]\n[[proxy.forward]]\nlisten = \"127.0.0.1:15432\"\nto = \"bad-target\"\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]

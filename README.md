@@ -40,10 +40,11 @@ Launch **Wi-Fi Switcheroo** from the Start Menu (or run `wifi-switcheroo.exe`). 
 
 With a second Wi-Fi adapter (a USB one is fine), both networks can stay connected and each connection can use the right one. Open the **Dual-Wi-Fi Proxy** tab in Settings and turn on **Routing proxy**. Everything can be added, changed and removed there:
 
-- **Routes:** click **+ Add route** and type or paste sites, web addresses, IP addresses, ranges or ports, separated by commas. Then pick a network. **+ WhatsApp** and **+ Databases** add ready-made routes. Click a route to edit it, or the × of one item to remove only that.
+- **Routes & live tester:** click **+ Add route** and type or paste sites, web addresses, IP addresses, ranges or ports, separated by commas. Then pick a network. **+ WhatsApp** and **+ Databases** add ready-made routes, and **Test a destination** shows immediately which Wi-Fi network any URL, IP, or `host:port` will use.
 - **Dedicated network ports:** click **+ Pin network** to open an extra HTTP/SOCKS5 port pinned to one Wi-Fi network — ideal for API clients (like Bruno or Postman), CLI tools, or individual apps on other devices that need every request to use one network without maintaining a domain list.
 - **Port forwards:** click **+ Add port** and enter a server such as `db.dev.example.com:5432` (automatically shared with hotspot devices when **Share with other devices** is on).
-- **Share with other devices:** allows phones and laptops (iOS, Android, macOS, Windows) on this PC's Mobile hotspot to use the proxy, pinned ports, and forwards, and serves a built-in **Device setup page** at `http://192.168.137.1:8899`.
+- **Share with other devices & QR code:** allows phones and laptops (iOS, Android, macOS, Windows) on this PC's Mobile hotspot to use the proxy, pinned ports, and forwards, displays a scannable QR code in Settings, and serves a built-in offline **Device setup page** at `http://192.168.137.1:8899`.
+- **Paste / Copy TOML:** click **Paste TOML** to import a `[proxy]` configuration straight from your clipboard, or **Copy TOML** to export and share it.
 - **App rules** from the **App & Website Rules** tab also apply to programs on this PC that use the proxy.
 
 The same settings in `%APPDATA%\wifi-switcheroo\config.toml`:

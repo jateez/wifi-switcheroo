@@ -3,6 +3,7 @@
 pub mod config;
 pub mod engine;
 pub mod proxy;
+pub mod qr;
 pub mod recents;
 
 pub use config::{
@@ -10,5 +11,6 @@ pub use config::{
     without_versions,
 };
 pub use engine::{Engine, Event, Network, Reason};
-pub use proxy::{Forward, PinnedPort, ProxyConfig, Route};
+pub use proxy::{Forward, PinnedPort, ProxyConfig, Route, RouteMatch};
+pub use qr::QrCode;
 pub use recents::{RecentApp, RecentApps};

@@ -1,8 +1,11 @@
 //! The settings window. Every change is saved and applied right away.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
     App, Bounds, Context, Div, ElementId, FocusHandle, FontWeight, KeyBinding, KeyDownEvent,
@@ -10,8 +13,10 @@ use gpui::{
     TitlebarOptions, Toggled, Window, WindowBounds, WindowOptions, actions, anchored, deferred,
     div, img, point, prelude::*, px, size,
 };
+use switcheroo_core::proxy::HOTSPOT_ADDRESS;
 use switcheroo_core::{
-    Appearance, Config, MAX_CHECK_SECONDS, MIN_CHECK_SECONDS, RecentApps, Rule, is_browser_path,
+    Appearance, Config, MAX_CHECK_SECONDS, MIN_CHECK_SECONDS, QrCode, RecentApps, Rule,
+    is_browser_path,
 };
 use switcheroo_platform::apps::{AppEntry, DiscoveredApps};
 use switcheroo_platform::icons::AppIcon;
@@ -83,6 +88,7 @@ pub fn run() {
                     if window.is_window_active() {
                         this.reload();
                         this.request_rule_icons(cx);
+                        this.probe_proxy(0, cx);
                         cx.notify();
                     }
                 })
@@ -105,6 +111,7 @@ pub fn run() {
                     this.commit_edit(cx);
                 })
                 .detach();
+                let test_focus = cx.focus_handle();
                 window.focus(&focus, cx);
                 let mut settings = Settings::new(
                     load_font(cx),
@@ -113,9 +120,11 @@ pub fn run() {
                     interval_focus,
                     url_focus,
                     edit_focus,
+                    test_focus,
                 );
                 settings.request_rule_icons(cx);
                 settings.refresh_apps(cx);
+                settings.probe_proxy(0, cx);
                 settings
             })
         });
@@ -140,6 +149,15 @@ enum Tab {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProxyHealth {
+    Off,
+    Checking,
+    Running,
+    PortInUse,
+    Stopped,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Menu {
     Apps,
     BrowserApps,
@@ -155,10 +173,12 @@ struct Settings {
     interval_focus: FocusHandle,
     url_focus: FocusHandle,
     edit_focus: FocusHandle,
+    test_focus: FocusHandle,
     config_file: PathBuf,
     recent_file: PathBuf,
     config: Config,
     tab: Tab,
+    proxy_health: ProxyHealth,
     /// Display names, in the same order as the rules.
     names: Vec<SharedString>,
     networks: Vec<String>,
@@ -180,6 +200,12 @@ struct Settings {
     url_edit_is_new: bool,
     /// The open text box of the routing proxy.
     edit: Option<routes::Edit>,
+    /// Live destination typed into the inline route tester.
+    test_input: String,
+    /// Cached QR code bitmap for the hotspot setup URL.
+    qr_cache: Option<(String, Arc<RenderImage>)>,
+    /// Feedback banner for Paste/Copy TOML actions `(is_ok, message)`.
+    toml_notice: Option<(bool, SharedString)>,
     /// The button that copied something last.
     copied: Option<String>,
     starts_with_system: bool,
@@ -195,6 +221,7 @@ impl Settings {
         interval_focus: FocusHandle,
         url_focus: FocusHandle,
         edit_focus: FocusHandle,
+        test_focus: FocusHandle,
     ) -> Self {
         let mut settings = Self {
             font,
@@ -203,10 +230,12 @@ impl Settings {
             interval_focus,
             url_focus,
             edit_focus,
+            test_focus,
             config_file: system::config_file(),
             recent_file: system::recent_apps_file(),
             config: Config::default(),
             tab: Tab::Apps,
+            proxy_health: ProxyHealth::Off,
             names: Vec::new(),
             networks: Vec::new(),
             connected: None,
@@ -222,6 +251,9 @@ impl Settings {
             url_edit: None,
             url_edit_is_new: false,
             edit: None,
+            test_input: String::new(),
+            qr_cache: None,
+            toml_notice: None,
             copied: None,
             starts_with_system: false,
             menu: None,
@@ -236,6 +268,43 @@ impl Settings {
 
     fn is_live_network(&self, name: &str) -> bool {
         self.live.iter().any(|live| live == name) || self.connected.as_deref() == Some(name)
+    }
+
+    fn update_qr(&mut self) {
+        let url = format!("http://{HOTSPOT_ADDRESS}:{}", self.config.proxy.listen.port());
+        if self.qr_cache.as_ref().is_some_and(|(cached, _)| cached == &url) {
+            return;
+        }
+        self.qr_cache = QrCode::encode(&url).and_then(|qr| {
+            let (width, height, rgba) = qr.to_rgba(4);
+            let buffer = image::RgbaImage::from_raw(width, height, rgba)?;
+            Some((url, Arc::new(RenderImage::new([image::Frame::new(buffer)]))))
+        });
+    }
+
+    pub(super) fn probe_proxy(&mut self, delay_ms: u64, cx: &mut Context<Self>) {
+        if !self.config.proxy.enabled {
+            self.proxy_health = ProxyHealth::Off;
+            return;
+        }
+        let port = self.config.proxy.listen.port();
+        self.proxy_health = ProxyHealth::Checking;
+        let job = cx.background_spawn(async move {
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            check_local_proxy(port)
+        });
+        cx.spawn(async move |this, cx| {
+            let health = job.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.config.proxy.enabled && this.config.proxy.listen.port() == port {
+                    this.proxy_health = health;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn reload(&mut self) {
@@ -262,6 +331,7 @@ impl Settings {
         self.edit = None;
         self.starts_with_system = system::starts_with_system();
         self.update_names();
+        self.update_qr();
     }
 
     fn refresh_apps(&mut self, cx: &mut Context<Self>) {
@@ -388,6 +458,8 @@ impl Settings {
             Err(error) => Some(format!("Could not save the settings: {error}").into()),
         };
         self.update_names();
+        self.update_qr();
+        self.probe_proxy(220, cx);
         cx.notify();
     }
 
@@ -1187,6 +1259,7 @@ impl Settings {
                     this.reload();
                     this.refresh_apps(cx);
                     this.request_rule_icons(cx);
+                    this.probe_proxy(0, cx);
                     cx.notify();
                 },
             )))
@@ -1270,15 +1343,36 @@ impl Settings {
                     )
                 })
                 .when(proxy.enabled, |r| {
-                    r.child(badge(
-                        format!("PROXY :{}", proxy.listen.port()),
-                        theme.subtle,
-                        theme.border,
-                        theme.text,
-                    ))
+                    let (label, bg, border, fg) = match self.proxy_health {
+                        ProxyHealth::Running => (
+                            format!("PROXY :{} LIVE", proxy.listen.port()),
+                            theme.success_bg,
+                            theme.success,
+                            theme.success,
+                        ),
+                        ProxyHealth::PortInUse => (
+                            format!("PORT :{} IN USE", proxy.listen.port()),
+                            theme.error_bg,
+                            theme.error,
+                            theme.error,
+                        ),
+                        ProxyHealth::Stopped => (
+                            "PROXY STOPPED".to_owned(),
+                            theme.warning_bg,
+                            theme.warning,
+                            theme.warning,
+                        ),
+                        ProxyHealth::Checking | ProxyHealth::Off => (
+                            format!("PROXY :{}", proxy.listen.port()),
+                            theme.subtle,
+                            theme.border,
+                            theme.text,
+                        ),
+                    };
+                    r.child(badge(label, bg, border, fg))
                 })
                 .when(proxy.enabled && proxy.is_shared(), |r| {
-                    r.child(badge("HOTSPOT", theme.success_bg, theme.success, theme.success))
+                    r.child(badge("HOTSPOT", theme.subtle, theme.border, theme.text))
                 })
                 .child(badge(saved, theme.subtle, theme.divider, theme.muted)),
         )
@@ -2131,7 +2225,9 @@ impl Render for Settings {
                             page.child(self.rules(theme, window, cx))
                                 .child(self.general(theme, window, cx))
                         })
-                        .when(self.tab == Tab::Proxy, |page| page.child(self.routing(theme, cx))),
+                        .when(self.tab == Tab::Proxy, |page| {
+                            page.child(self.routing(theme, window, cx))
+                        }),
                 ),
             )
             // Catches the click that closes an open menu.
@@ -2418,4 +2514,20 @@ fn icon_cache_key(path: &Path) -> String {
 fn to_render_image(icon: AppIcon) -> Option<Arc<RenderImage>> {
     let buffer = image::RgbaImage::from_raw(icon.width, icon.height, icon.bgra)?;
     Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
+}
+
+fn check_local_proxy(port: u16) -> ProxyHealth {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(250)) else {
+        return ProxyHealth::Stopped;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    if stream.write_all(b"GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").is_err() {
+        return ProxyHealth::PortInUse;
+    }
+    let mut buf = [0u8; 512];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    let reply = String::from_utf8_lossy(&buf[..n]);
+    if reply.contains("FindProxyForURL") { ProxyHealth::Running } else { ProxyHealth::PortInUse }
 }

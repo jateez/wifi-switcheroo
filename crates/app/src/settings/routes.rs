@@ -1,8 +1,8 @@
 //! The part of the settings window for the routing proxy.
 
-use gpui::{AnyElement, ClipboardItem};
+use gpui::{AnyElement, ClipboardItem, img};
 use switcheroo_core::proxy::{DATABASE_PORTS, HOTSPOT_ADDRESS};
-use switcheroo_core::{Forward, PinnedPort, Route};
+use switcheroo_core::{Forward, PinnedPort, ProxyConfig, Route};
 
 use super::*;
 
@@ -169,8 +169,106 @@ impl Settings {
     ) {
         self.commit_edit(cx);
         self.edit = None;
+        self.toml_notice = None;
         change(&mut self.config.proxy);
         self.save(cx);
+    }
+
+    fn handle_test_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.platform || (modifiers.alt && !modifiers.control) {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                if !self.test_input.is_empty() {
+                    self.test_input.clear();
+                } else {
+                    window.focus(&self.focus, cx);
+                }
+            }
+            "backspace" if modifiers.control => self.test_input.clear(),
+            "backspace" => {
+                self.test_input.pop();
+            }
+            "c" if modifiers.control => {
+                if !self.test_input.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(self.test_input.clone()));
+                }
+            }
+            "v" if modifiers.control => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    let cleaned: String = text
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control() && !c.is_whitespace())
+                        .collect();
+                    self.test_input.push_str(&cleaned);
+                }
+            }
+            _ => match &event.keystroke.key_char {
+                Some(text)
+                    if !text.is_empty()
+                        && !text.chars().any(|c| c.is_control() || c.is_whitespace()) =>
+                {
+                    self.test_input.push_str(text);
+                }
+                _ => return,
+            },
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn paste_toml_config(&mut self, cx: &mut Context<Self>) {
+        self.commit_edit(cx);
+        self.edit = None;
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.toml_notice =
+                Some((false, "Clipboard has no text. Copy a [proxy] TOML snippet first.".into()));
+            cx.notify();
+            return;
+        };
+        match ProxyConfig::from_toml_snippet(&text) {
+            Ok(imported) => {
+                let summary = format!(
+                    "Applied TOML: {} route{}, {} pinned port{}, {} forward{}.",
+                    imported.routes.len(),
+                    if imported.routes.len() == 1 { "" } else { "s" },
+                    imported.ports.len(),
+                    if imported.ports.len() == 1 { "" } else { "s" },
+                    imported.forwards.len(),
+                    if imported.forwards.len() == 1 { "" } else { "s" },
+                );
+                self.config.proxy = imported;
+                self.toml_notice = Some((true, summary.into()));
+                self.save(cx);
+            }
+            Err(error) => {
+                self.toml_notice = Some((false, error.into()));
+                cx.notify();
+            }
+        }
+    }
+
+    fn copy_toml_config(&mut self, cx: &mut Context<Self>) {
+        self.commit_edit(cx);
+        match self.config.proxy.to_toml_snippet() {
+            Ok(snippet) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(snippet));
+                self.copied = Some("copy-toml".to_owned());
+                self.toml_notice = Some((true, "Copied [proxy] TOML config to clipboard.".into()));
+            }
+            Err(error) => {
+                self.toml_notice = Some((false, format!("Could not export TOML: {error}").into()));
+            }
+        }
+        cx.notify();
     }
 
     fn choose_network(&mut self, choice: Choice, name: Option<String>, cx: &mut Context<Self>) {
@@ -783,35 +881,312 @@ impl Settings {
         )
     }
 
-    pub(super) fn routing(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
+    fn route_tester(&self, theme: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+        let focused = self.test_focus.is_focused(window);
+        let empty = self.test_input.is_empty();
+        let matched = self.config.proxy.explain(&self.test_input);
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .border_t_1()
+            .border_color(theme.divider)
+            .px_4()
+            .py_3()
+            .bg(theme.subtle)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.muted)
+                            .child("TEST A DESTINATION"),
+                    )
+                    .when(!empty, |row| {
+                        row.child(
+                            div()
+                                .id("clear-test")
+                                .text_xs()
+                                .text_color(theme.muted)
+                                .cursor_pointer()
+                                .hover(move |s| s.text_color(theme.text))
+                                .child("Clear")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.test_input.clear();
+                                    window.focus(&this.test_focus, cx);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("route-tester")
+                            .role(Role::TextInput)
+                            .aria_label("Test a destination URL, domain, IP or host:port")
+                            .tab_index(0)
+                            .track_focus(&self.test_focus)
+                            .on_key_down(cx.listener(Self::handle_test_key))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                window.focus(&this.test_focus, cx);
+                                cx.notify();
+                            }))
+                            .flex_1()
+                            .min_w(px(220.))
+                            .h(px(32.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(if focused { theme.accent } else { theme.border })
+                            .bg(theme.card)
+                            .text_xs()
+                            .cursor_text()
+                            .text_color(if empty { theme.muted } else { theme.text })
+                            .child(div().truncate().child(if empty {
+                                if focused {
+                                    "|Try https://api.dev.example.com or 10.20.1.7:5432".to_owned()
+                                } else {
+                                    "Try https://api.dev.example.com or 10.20.1.7:5432".to_owned()
+                                }
+                            } else if focused {
+                                format!("{}|", self.test_input)
+                            } else {
+                                self.test_input.clone()
+                            })),
+                    )
+                    .children(matched.map(|result| {
+                        let (label, bg, border, fg) = match &result.network {
+                            Some(net) if self.is_live_network(net) => (
+                                format!("\u{2192} {net}"),
+                                theme.success_bg,
+                                theme.success,
+                                theme.success,
+                            ),
+                            Some(net)
+                                if !self.networks.is_empty() && !self.networks.contains(net) =>
+                            {
+                                (
+                                    format!("\u{2192} {net} (missing)"),
+                                    theme.warning_bg,
+                                    theme.warning,
+                                    theme.warning,
+                                )
+                            }
+                            Some(net) => {
+                                (format!("\u{2192} {net}"), theme.card, theme.border, theme.text)
+                            }
+                            None => (
+                                "\u{2192} Windows decides".to_owned(),
+                                theme.card,
+                                theme.divider,
+                                theme.muted,
+                            ),
+                        };
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(badge(label, bg, border, fg))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted)
+                                    .whitespace_nowrap()
+                                    .child(result.reason),
+                            )
+                    })),
+            )
+    }
+
+    pub(super) fn routing(&self, theme: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
         let proxy = &self.config.proxy;
         let port = proxy.listen.port();
         let is_shared = proxy.is_shared();
         let has_whatsapp =
             proxy.routes.iter().any(|r| r.hosts.iter().any(|h| h.eq_ignore_ascii_case("whatsapp")));
         let has_databases = proxy.routes.iter().any(|r| !r.ports.is_empty());
-        let section = div().flex_none().flex().flex_col().gap_3().child(heading(
-            "Two Wi-Fi networks at once",
-            "Use two Wi-Fi adapters simultaneously and route each site, app, or port to the right network.",
-            theme,
-        ));
+        let copy_toml_done = self.copied.as_deref() == Some("copy-toml");
+
+        let section = div().flex_none().flex().flex_col().gap_3().child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_end()
+                .justify_between()
+                .gap_3()
+                .child(heading(
+                    "Two Wi-Fi networks at once",
+                    "Keep two Wi-Fi adapters connected and route each site, app, or port cleanly.",
+                    theme,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            button("copy-toml", theme)
+                                .when(copy_toml_done, |b| {
+                                    b.border_color(theme.success).text_color(theme.success)
+                                })
+                                .child(if copy_toml_done {
+                                    "Copied TOML \u{2713}"
+                                } else {
+                                    "Copy TOML"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_toml_config(cx);
+                                })),
+                        )
+                        .child(
+                            highlighted_button("paste-toml", theme).child("Paste TOML").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.paste_toml_config(cx);
+                                }),
+                            ),
+                        ),
+                ),
+        );
+
+        let toml_banner = self.toml_notice.as_ref().map(|(ok, message)| {
+            let (bg, border, fg) = if *ok {
+                (theme.success_bg, theme.success, theme.success)
+            } else {
+                (theme.error_bg, theme.error, theme.error)
+            };
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_4()
+                .py_2()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(message.clone()),
+                )
+                .child(
+                    div()
+                        .id("dismiss-toml")
+                        .text_xs()
+                        .text_color(fg)
+                        .cursor_pointer()
+                        .child("\u{00D7}")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toml_notice = None;
+                            cx.notify();
+                        })),
+                )
+        });
+
+        let health_line = proxy.enabled.then(|| {
+            let (text, color) = match self.proxy_health {
+                ProxyHealth::Running => (
+                    format!(
+                        "Proxy is live on {}{}",
+                        proxy.listen,
+                        if is_shared { " (accepting hotspot devices)" } else { " (this PC only)" }
+                    ),
+                    theme.success,
+                ),
+                ProxyHealth::Checking => ("Checking proxy status...".to_owned(), theme.muted),
+                ProxyHealth::PortInUse => (
+                    format!(
+                        "Port {port} is already used by another program. Change the port or close the other app."
+                    ),
+                    theme.error,
+                ),
+                ProxyHealth::Stopped => (
+                    "Proxy is enabled in settings, but not listening yet. Start Wi-Fi Switcheroo in the system tray."
+                        .to_owned(),
+                    theme.warning,
+                ),
+                ProxyHealth::Off => (String::new(), theme.muted),
+            };
+            div()
+                .px_4()
+                .pb_3()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color)
+                .child(text)
+        });
+
         let switch_row = row(theme, true)
             .child(setting(
                 "Routing proxy",
-                "Runs an HTTP + SOCKS5 (TCP/UDP) proxy that binds each connection to its chosen Wi-Fi adapter.",
+                "Runs an HTTP + SOCKS5 (TCP/UDP) proxy that binds each connection to its Wi-Fi adapter.",
                 theme,
             ))
             .child(switch("proxy", "Routing proxy", proxy.enabled, theme).on_click(cx.listener(
                 |this, _, _, cx| this.change_proxy(cx, |proxy| proxy.enabled = !proxy.enabled),
             )));
         if !proxy.enabled {
-            return section.child(card(theme).child(switch_row));
+            return section.children(toml_banner).child(card(theme).child(switch_row));
         }
         let warning = (self.adapters < 2).then(|| {
             div().px_4().pb_3().text_xs().text_color(theme.warning).child(
-                "Only one Wi-Fi adapter found. Plug in a second one to use two networks at once.",
+                "Only one Wi-Fi adapter found. Plug in a second USB Wi-Fi adapter to use two networks at once.",
             )
         });
+        let quickstart = (proxy.routes.is_empty()
+            && proxy.ports.is_empty()
+            && proxy.forwards.is_empty())
+        .then(|| {
+            card(theme).child(
+                div()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .bg(theme.subtle)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("QUICK START EXAMPLE"),
+                    )
+                    .child(caption_text(
+                        "1. Connect each Wi-Fi adapter to a different network (for example, Office + Dev).",
+                        theme,
+                    ))
+                    .child(caption_text(
+                        "2. Add routes below — e.g. whatsapp -> Office, *.dev.example.com -> Dev — or click Paste TOML above.",
+                        theme,
+                    ))
+                    .child(caption_text(
+                        "3. Connect this PC with the PAC script, or turn on Share with other devices and scan the QR code on your phone.",
+                        theme,
+                    )),
+            )
+        });
+
         // Presets add a complete rule, which can be edited like any other.
         let preset =
             |id: &'static str, label: &'static str, targets: String, cx: &mut Context<Self>| {
@@ -828,8 +1203,8 @@ impl Settings {
                 row(theme, true)
                     .flex_wrap()
                     .child(setting(
-                        "Routes",
-                        "The most specific domain, IP, CIDR, or port wins.",
+                        "1. Route by site, IP, or port",
+                        "Most specific rule wins. Example: *.dev.example.com, 10.20.0.0/16, :5432",
                         theme,
                     ))
                     .when(!has_whatsapp, |row| {
@@ -849,7 +1224,7 @@ impl Settings {
                 row(theme, false)
                     .child(setting(
                         "Everything else",
-                        "Default Wi-Fi for traffic without a route.",
+                        "Default Wi-Fi for sites without a matching route.",
                         theme,
                     ))
                     .child(self.network_choice(
@@ -858,13 +1233,15 @@ impl Settings {
                         theme,
                         cx,
                     )),
-            );
+            )
+            .child(self.route_tester(theme, window, cx));
+
         let pinned_ports = card(theme)
             .child(
                 row(theme, true)
                     .child(setting(
-                        "Dedicated network ports",
-                        "Pin an extra HTTP/SOCKS5 port to one Wi-Fi — ideal for API clients or apps on other devices.",
+                        "2. Pin a port to one Wi-Fi (optional)",
+                        "All traffic sent to a pinned port uses that Wi-Fi — ideal for API clients (Bruno, Postman, curl) on another laptop.",
                         theme,
                     ))
                     .child(button("add-pinned", theme).child("+ Pin network").on_click(
@@ -883,12 +1260,13 @@ impl Settings {
                     )),
             )
             .children(self.pinned_rows(theme, cx));
+
         let forwards = card(theme)
             .child(
                 row(theme, true)
                     .child(setting(
-                        "Port forwards",
-                        "Direct TCP ports for database tools and apps that cannot use a proxy.",
+                        "3. Direct port forwards (optional)",
+                        "For database tools without proxy support. Example: forward db.dev.example.com:5432, then connect to :15432.",
                         theme,
                     ))
                     .child(button("add-forward", theme).child("+ Add port").on_click(cx.listener(
@@ -896,18 +1274,88 @@ impl Settings {
                     ))),
             )
             .children(self.forward_rows(theme, cx));
+
+        let qr_panel = self.qr_cache.as_ref().map(|(url, qr_img)| {
+            let copy_url = url.clone();
+            let copied_qr = self.copied.as_deref() == Some("copy-qr-url");
+            row(theme, false)
+                .items_center()
+                .bg(theme.subtle)
+                .child(
+                    div()
+                        .flex_none()
+                        .p(px(4.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(gpui::rgb(0xffffff))
+                        .child(img(qr_img.clone()).size(px(116.))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Scan on iPhone or Android"),
+                        )
+                        .child(caption_text(
+                            "1. Join this PC's Mobile hotspot.\n2. Point your camera here to open the offline 1-tap setup page (iOS, Android, macOS, Windows).",
+                            theme,
+                        ))
+                        .child(
+                            div().flex().child(
+                                button("copy-qr-url", theme)
+                                    .when(copied_qr, |b| {
+                                        b.border_color(theme.success).text_color(theme.success)
+                                    })
+                                    .child(copy_url.clone())
+                                    .child(
+                                        div()
+                                            .ml_2()
+                                            .text_color(if copied_qr {
+                                                theme.success
+                                            } else {
+                                                theme.muted
+                                            })
+                                            .child(if copied_qr {
+                                                "Copied \u{2713}"
+                                            } else {
+                                                "Copy"
+                                            }),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_url.clone(),
+                                        ));
+                                        this.copied = Some("copy-qr-url".to_owned());
+                                        cx.notify();
+                                    })),
+                            ),
+                        ),
+                )
+        });
+
         let devices = card(theme)
             .child(
-                self.copy_row(
-                    "copy-local",
-                    "This PC (PAC script)",
-                    "Paste as the setup script in Windows Proxy settings.",
-                    format!("http://127.0.0.1:{port}/proxy.pac"),
+                row(theme, true).child(setting(
+                    "4. Connect this PC & other devices",
+                    "Use the PAC script for automatic site routing, or HTTP/SOCKS5 for manual apps and UDP calls.",
                     theme,
-                    cx,
-                )
-                .border_t_0(),
+                )),
             )
+            .child(self.copy_row(
+                "copy-local",
+                "This PC (PAC script)",
+                "Paste as the setup script in Windows Proxy settings.",
+                format!("http://127.0.0.1:{port}/proxy.pac"),
+                theme,
+                cx,
+            ))
             .child(self.copy_row(
                 "copy-local-proxy",
                 "This PC (HTTP / SOCKS5)",
@@ -927,7 +1375,7 @@ impl Settings {
                 row(theme, false)
                     .child(setting(
                         "Share with other devices",
-                        "Allow phones and laptops (iOS, Android, macOS, Windows) on this PC's hotspot to use the proxy, pinned ports, and forwards.",
+                        "Allow iOS, Android, macOS, and Windows devices on this PC's hotspot to use the proxy, pinned ports, and forwards.",
                         theme,
                     ))
                     .child(switch("share", "Share with other devices", is_shared, theme).on_click(
@@ -956,14 +1404,7 @@ impl Settings {
                         )),
                 )
                 .children(self.edit_error(&[Field::Clients], theme))
-                .child(self.copy_row(
-                    "copy-setup-page",
-                    "Device setup page",
-                    "Open this in Safari or Chrome on a connected phone or laptop for 1-tap copy and OS steps.",
-                    format!("http://{HOTSPOT_ADDRESS}:{port}"),
-                    theme,
-                    cx,
-                ))
+                .children(qr_panel)
                 .child(self.copy_row(
                     "copy-hotspot",
                     "Hotspot PAC URL",
@@ -988,8 +1429,11 @@ impl Settings {
                     ),
                 )
             });
+
         section
-            .child(card(theme).child(switch_row).children(warning))
+            .children(toml_banner)
+            .child(card(theme).child(switch_row).children(health_line).children(warning))
+            .children(quickstart)
             .child(routes)
             .child(pinned_ports)
             .child(forwards)
