@@ -2,7 +2,7 @@
 
 use gpui::{AnyElement, ClipboardItem, img};
 use switcheroo_core::proxy::{DATABASE_PORTS, HOTSPOT_ADDRESS};
-use switcheroo_core::{Forward, PinnedPort, ProxyConfig, Route};
+use switcheroo_core::{Forward, PinnedPort, ProxyConfig, ProxyProfile, Route};
 
 use super::*;
 
@@ -16,6 +16,8 @@ pub(super) enum Field {
     ForwardTo(usize),
     ForwardPort(usize),
     Clients,
+    NewProfile,
+    ClientProxy(usize),
 }
 
 /// Something that has a Wi-Fi network to choose.
@@ -43,7 +45,7 @@ impl Settings {
         self.menu = None;
         let proxy = &self.config.proxy;
         let draft = match field {
-            Field::NewRoute | Field::NewForward => String::new(),
+            Field::NewRoute | Field::NewForward | Field::NewProfile => String::new(),
             Field::Route(i) => proxy.routes.get(i).map(Route::targets).unwrap_or_default(),
             Field::PinnedPort(i) => {
                 proxy.ports.get(i).map(|p| p.listen.port().to_string()).unwrap_or_default()
@@ -53,6 +55,9 @@ impl Settings {
                 proxy.forwards.get(i).map(|f| f.listen.port().to_string()).unwrap_or_default()
             }
             Field::Clients => proxy.clients_text(),
+            Field::ClientProxy(i) => {
+                self.config.client.hotspots.get(i).map(|h| h.proxy.clone()).unwrap_or_default()
+            }
         };
         self.edit = Some(Edit { field, draft, error: None });
         window.focus(&self.edit_focus, cx);
@@ -62,9 +67,35 @@ impl Settings {
     /// Saves the open text box. If its text is not valid it stays open and says why.
     pub(super) fn commit_edit(&mut self, cx: &mut Context<Self>) {
         let Some(edit) = self.edit.take() else { return };
-        let is_new = matches!(edit.field, Field::NewRoute | Field::NewForward);
+        let is_new = matches!(edit.field, Field::NewRoute | Field::NewForward | Field::NewProfile);
         if is_new && edit.draft.trim().is_empty() {
             return cx.notify();
+        }
+        if edit.field == Field::NewProfile {
+            let name = edit.draft.trim().to_owned();
+            let snapshot = self.config.proxy.clone();
+            if let Some(existing) =
+                self.config.proxy_profiles.iter_mut().find(|p| p.name.eq_ignore_ascii_case(&name))
+            {
+                existing.proxy = snapshot;
+            } else {
+                self.config
+                    .proxy_profiles
+                    .push(ProxyProfile { name: name.clone(), proxy: snapshot });
+            }
+            self.toml_notice = Some((true, format!("Saved location profile \"{name}\".").into()));
+            self.save(cx);
+            return;
+        }
+        if let Field::ClientProxy(i) = edit.field {
+            match self.config.client.set_hotspot_proxy(i, &edit.draft) {
+                Ok(()) => self.save(cx),
+                Err(error) => {
+                    self.edit = Some(Edit { error: Some(error.into()), ..edit });
+                    cx.notify();
+                }
+            }
+            return;
         }
         let network = self.network_for_new_rule();
         let mut proxy = self.config.proxy.clone();
@@ -87,6 +118,7 @@ impl Settings {
             },
             (Field::ForwardPort(i), _) => proxy.set_forward_port(i, &edit.draft),
             (Field::Clients, _) => proxy.set_clients(&edit.draft),
+            (Field::NewProfile | Field::ClientProxy(_), _) => Ok(()),
         };
         match result {
             Err(error) => self.edit = Some(Edit { error: Some(error.into()), ..edit }),
@@ -309,7 +341,7 @@ impl Settings {
         });
     }
 
-    fn text_box(
+    pub(super) fn text_box(
         &self,
         field: Field,
         value: String,
@@ -326,6 +358,8 @@ impl Settings {
             Field::ForwardTo(i) => ("forward-to", i).into(),
             Field::ForwardPort(i) => ("forward-port", i).into(),
             Field::Clients => "clients".into(),
+            Field::NewProfile => "new-profile".into(),
+            Field::ClientProxy(i) => ("client-proxy", i).into(),
         };
         let base = div()
             .id(id)
@@ -374,7 +408,7 @@ impl Settings {
     }
 
     /// The problem with the text in `fields`, if one of them is open.
-    fn edit_error(&self, fields: &[Field], theme: Theme) -> Option<Div> {
+    pub(super) fn edit_error(&self, fields: &[Field], theme: Theme) -> Option<Div> {
         let edit = self.edit.as_ref().filter(|edit| fields.contains(&edit.field))?;
         let error = edit.error.clone()?;
         Some(div().px_4().pb_3().text_xs().text_color(theme.error).child(error))
@@ -951,7 +985,7 @@ impl Settings {
             .children(self.edit_error(&[field], theme))
     }
 
-    fn copy_row(
+    pub(super) fn copy_row(
         &self,
         id: &'static str,
         title: &'static str,
@@ -1116,6 +1150,188 @@ impl Settings {
             )
     }
 
+    fn profiles_card(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
+        let profiles = &self.config.proxy_profiles;
+        let adding = self.is_editing(Field::NewProfile);
+        let chips: Vec<_> = profiles
+            .iter()
+            .enumerate()
+            .map(|(i, profile)| {
+                let name = profile.name.clone();
+                let is_active = profile.proxy.routes == self.config.proxy.routes
+                    && profile.proxy.default_network == self.config.proxy.default_network
+                    && profile.proxy.ports == self.config.proxy.ports;
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .h(px(28.))
+                    .pl(px(10.))
+                    .pr(px(4.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(if is_active { theme.accent } else { theme.border })
+                    .bg(if is_active { theme.accent } else { theme.card })
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if is_active { theme.on_accent } else { theme.text })
+                    .child(
+                        div()
+                            .id(("load-profile", i))
+                            .cursor_pointer()
+                            .child(name.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.commit_edit(cx);
+                                if let Some(saved) = this.config.proxy_profiles.get(i).cloned() {
+                                    let was_enabled = this.config.proxy.enabled;
+                                    this.config.proxy = saved.proxy;
+                                    this.config.proxy.enabled = was_enabled;
+                                    this.toml_notice = Some((
+                                        true,
+                                        format!("Switched to profile \"{}\".", saved.name).into(),
+                                    ));
+                                    this.save(cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(("del-profile", i))
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.error_bg).text_color(theme.error))
+                            .child("\u{00D7}")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if i < this.config.proxy_profiles.len() {
+                                    this.config.proxy_profiles.remove(i);
+                                    this.save(cx);
+                                }
+                            })),
+                    )
+            })
+            .collect();
+
+        // Find any configured network not currently live so the user can remap it in 1 click.
+        let mut stale_networks: Vec<String> = self
+            .config
+            .proxy
+            .routes
+            .iter()
+            .map(|r| r.network.clone())
+            .chain(self.config.proxy.ports.iter().map(|p| p.network.clone()))
+            .chain(self.config.proxy.forwards.iter().filter_map(|f| f.network.clone()))
+            .chain(self.config.proxy.default_network.clone())
+            .filter(|name| !self.is_live_network(name))
+            .collect();
+        stale_networks.sort();
+        stale_networks.dedup();
+        let remap_strip = if !stale_networks.is_empty() && !self.live.is_empty() {
+            let live_targets = self.live.clone();
+            let mut rows = Vec::new();
+            for (si, missing) in stale_networks.into_iter().enumerate() {
+                let mut buttons = Vec::new();
+                for (li, live) in live_targets.iter().enumerate() {
+                    let from = missing.clone();
+                    let to = live.clone();
+                    buttons.push(
+                        button(("remap", si * 100 + li), theme)
+                            .h(px(26.))
+                            .px_2()
+                            .text_xs()
+                            .child(format!("\u{2192} {live}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let from = from.clone();
+                                let to = to.clone();
+                                let mut count = 0;
+                                this.change_proxy(cx, |proxy| {
+                                    count = proxy.remap_network(&from, &to);
+                                });
+                                this.toml_notice = Some((
+                                    true,
+                                    format!(
+                                        "Remapped \"{from}\" \u{2192} \"{to}\" ({count} updated)."
+                                    )
+                                    .into(),
+                                ));
+                                cx.notify();
+                            })),
+                    );
+                }
+                rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(badge(missing, theme.warning_bg, theme.warning, theme.warning))
+                        .children(buttons),
+                );
+            }
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(theme.divider)
+                    .px_4()
+                    .py_3()
+                    .bg(theme.subtle)
+                    .child(caption_text(
+                        "Moved to another area? Remap disconnected SSIDs across all routes, ports, and forwards in 1 click:",
+                        theme,
+                    ))
+                    .children(rows),
+            )
+        } else {
+            None
+        };
+
+        card(theme)
+            .child(
+                row(theme, true)
+                    .flex_wrap()
+                    .child(setting(
+                        "Location profiles",
+                        "Save reusable setups for different offices, branches, or travel areas.",
+                        theme,
+                    ))
+                    .child(button("save-profile", theme).child("+ Save profile").on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.start_edit(Field::NewProfile, window, cx);
+                        }),
+                    )),
+            )
+            .when(adding, |card| {
+                card.child(self.new_row(
+                    Field::NewProfile,
+                    "Profile name (e.g. Office A, Home + 5G)",
+                    "Location profile name",
+                    theme,
+                    cx,
+                ))
+            })
+            .when(!chips.is_empty(), |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(theme.divider)
+                        .px_4()
+                        .py_3()
+                        .children(chips),
+                )
+            })
+            .children(remap_strip)
+    }
+
     pub(super) fn routing(&self, theme: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
         let proxy = &self.config.proxy;
         let port = proxy.listen.port();
@@ -1266,7 +1482,16 @@ impl Settings {
                 theme,
             ))
             .child(switch("proxy", "Routing proxy", proxy.enabled, theme).on_click(cx.listener(
-                |this, _, _, cx| this.change_proxy(cx, |proxy| proxy.enabled = !proxy.enabled),
+                |this, _, _, cx| {
+                    let default_net =
+                        this.live.first().cloned().or_else(|| this.networks.first().cloned());
+                    this.change_proxy(cx, |proxy| {
+                        proxy.enabled = !proxy.enabled;
+                        if proxy.enabled && proxy.default_network.is_none() {
+                            proxy.default_network = default_net;
+                        }
+                    });
+                },
             )));
         if !proxy.enabled {
             return section.children(toml_banner).child(card(theme).child(switch_row));
@@ -1673,6 +1898,7 @@ impl Settings {
         section
             .children(toml_banner)
             .child(card(theme).child(switch_row).children(health_line).children(warning))
+            .child(self.profiles_card(theme, cx))
             .child(self.adapters_card(theme, cx))
             .children(quickstart)
             .child(routes)

@@ -21,8 +21,129 @@ pub const DATABASE_PORTS: [u16; 6] = [5432, 3306, 1433, 1521, 6379, 27017];
 /// The address of this PC on its own mobile hotspot, and the range of the devices on it.
 /// Windows uses the same ones everywhere.
 pub const HOTSPOT_ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 168, 137, 1);
+pub const DEFAULT_HOTSPOT_PROXY: &str = "192.168.137.1:8899";
 const HOTSPOT_DEVICES: Cidr =
     Cidr { address: IpAddr::V4(Ipv4Addr::new(192, 168, 137, 0)), prefix: 24 };
+
+/// A named snapshot of `ProxyConfig` for quick switching between locations or SSID sets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyProfile {
+    pub name: String,
+    pub proxy: ProxyConfig,
+}
+
+/// Client-side per-SSID hotspot proxy automation for Windows devices connecting to a
+/// Wi-Fi Switcheroo hotspot. Turns Windows proxy ON only while joined to a listed SSID
+/// and restores Direct internet the instant you disconnect.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientConfig {
+    pub enabled: bool,
+    /// Also manage user-level HTTP_PROXY / HTTPS_PROXY / NO_PROXY env vars for CLI tools.
+    pub cli_env: bool,
+    #[serde(rename = "hotspot", skip_serializing_if = "Vec::is_empty")]
+    pub hotspots: Vec<HotspotRule>,
+}
+
+/// Pairs one hotspot Wi-Fi SSID with the host's proxy address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotspotRule {
+    pub ssid: String,
+    /// Host proxy address as `host:port`, e.g. `192.168.137.1:8899`.
+    pub proxy: String,
+    /// When true, configure Windows Automatic Proxy (`http://<proxy>/proxy.pac`) instead
+    /// of Manual HTTP/HTTPS proxy. Manual mode works for both browsers and desktop apps.
+    #[serde(default)]
+    pub use_pac: bool,
+}
+
+impl ClientConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Returns the matching hotspot rule if client mode is enabled and any connected
+    /// Wi-Fi SSID matches a configured hotspot (case-insensitive).
+    pub fn matching(&self, connected: &[String]) -> Option<&HotspotRule> {
+        if !self.enabled {
+            return None;
+        }
+        self.hotspots.iter().find(|rule| {
+            connected.iter().any(|ssid| ssid.trim().eq_ignore_ascii_case(rule.ssid.trim()))
+        })
+    }
+
+    pub fn add_hotspot(&mut self, ssid: String, proxy: &str) -> Result<(), String> {
+        let ssid = ssid.trim().to_owned();
+        if ssid.is_empty() {
+            return Err("Pick or enter a hotspot Wi-Fi name.".into());
+        }
+        if self.hotspots.iter().any(|h| h.ssid.eq_ignore_ascii_case(&ssid)) {
+            return Err(format!("`{ssid}` is already in the hotspot list."));
+        }
+        let proxy = validate_proxy_endpoint(proxy)?;
+        self.hotspots.insert(0, HotspotRule { ssid, proxy, use_pac: false });
+        Ok(())
+    }
+
+    pub fn set_hotspot_proxy(&mut self, index: usize, proxy: &str) -> Result<(), String> {
+        let validated = validate_proxy_endpoint(proxy)?;
+        if let Some(rule) = self.hotspots.get_mut(index) {
+            rule.proxy = validated;
+        }
+        Ok(())
+    }
+
+    pub fn to_toml_snippet(&self) -> Result<String, String> {
+        #[derive(Serialize)]
+        struct Wrapper<'a> {
+            client: &'a ClientConfig,
+        }
+        toml::to_string_pretty(&Wrapper { client: self }).map_err(|e| e.to_string())
+    }
+
+    pub fn from_toml_snippet(text: &str) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Wrapper {
+            client: ClientConfig,
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("Clipboard is empty. Copy a [client] TOML snippet first.".into());
+        }
+        let mut parsed = match toml::from_str::<Wrapper>(trimmed) {
+            Ok(wrapper) => wrapper.client,
+            Err(wrapped_err) => toml::from_str::<ClientConfig>(trimmed)
+                .map_err(|_| format!("Invalid TOML: {wrapped_err}"))?,
+        };
+        for rule in &mut parsed.hotspots {
+            rule.ssid = rule.ssid.trim().to_owned();
+            if rule.ssid.is_empty() {
+                return Err("Every hotspot entry needs a Wi-Fi SSID.".into());
+            }
+            rule.proxy = validate_proxy_endpoint(&rule.proxy)?;
+        }
+        Ok(parsed)
+    }
+}
+
+fn validate_proxy_endpoint(raw: &str) -> Result<String, String> {
+    let text = raw.trim();
+    let stripped = text
+        .strip_prefix("http://")
+        .or_else(|| text.strip_prefix("https://"))
+        .or_else(|| text.strip_prefix("HTTP://"))
+        .or_else(|| text.strip_prefix("HTTPS://"))
+        .unwrap_or(text);
+    let authority = stripped.split(['/', '?', '#']).next().unwrap_or("");
+    let (host, port) = split_host(authority, None)
+        .ok_or("Enter a proxy host and port, like 192.168.137.1:8899.")?;
+    check_host(&host)?;
+    if port == 0 {
+        return Err("Port 0 does not exist.".into());
+    }
+    Ok(format!("{host}:{port}"))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -472,10 +593,44 @@ impl ProxyConfig {
         }
     }
 
+    /// Replaces every reference to `from` with `to` across default network, routes,
+    /// pinned ports, and port forwards — handy when moving to a location with different SSIDs.
+    pub fn remap_network(&mut self, from: &str, to: &str) -> usize {
+        if from == to || to.trim().is_empty() {
+            return 0;
+        }
+        let mut changed = 0;
+        if self.default_network.as_deref() == Some(from) {
+            self.default_network = Some(to.to_owned());
+            changed += 1;
+        }
+        for route in &mut self.routes {
+            if route.network == from {
+                route.network = to.to_owned();
+                changed += 1;
+            }
+        }
+        for pinned in &mut self.ports {
+            if pinned.network == from {
+                pinned.network = to.to_owned();
+                changed += 1;
+            }
+        }
+        for forward in &mut self.forwards {
+            if forward.network.as_deref() == Some(from) {
+                forward.network = Some(to.to_owned());
+                changed += 1;
+            }
+        }
+        changed
+    }
+
     /// A script that tells other devices which destinations go to the proxy at `address`.
     ///
     /// Without `everything`, destinations without a route stay outside the proxy.
     /// Routes with only ports are left out: browsers do not connect to databases.
+    /// When served to remote devices (non-loopback), guards with `myIpAddress()` so a
+    /// cached PAC script immediately falls back to DIRECT after leaving the hotspot.
     pub fn pac(&self, address: SocketAddr, everything: bool) -> String {
         let mut script = format!(
             "function FindProxyForURL(url, host) {{\n  \
@@ -484,6 +639,15 @@ impl ProxyConfig {
              if (isPlainHostName(host) || host == \"127.0.0.1\" || host == \"{}\") return \"DIRECT\";\n",
             address.ip()
         );
+        if let IpAddr::V4(ip) = address.ip()
+            && !ip.is_loopback()
+        {
+            let [a, b, c, _] = ip.octets();
+            let _ = writeln!(
+                script,
+                "  if (!isInNet(myIpAddress(), \"{a}.{b}.{c}.0\", \"255.255.255.0\")) return \"DIRECT\";"
+            );
+        }
         for pattern in self.routes.iter().flat_map(|route| &route.hosts) {
             let pattern = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
             if let Ok(range) = pattern.parse::<Cidr>() {
@@ -578,6 +742,7 @@ impl ProxyConfig {
     /// and other computers can copy proxy addresses and follow quick OS setup steps.
     pub fn setup_page(&self, address: SocketAddr) -> String {
         let host = address.ip();
+        let port = address.port();
         let pac_url = format!("http://{address}/proxy.pac");
         let proxy_addr = address.to_string();
 
@@ -667,17 +832,17 @@ li+li{{margin-top:6px}}
 <body>
 <main>
 <h1>Wi-Fi Switcheroo</h1>
-<p class="hint">Route sites, apps and services across two Wi-Fi networks from this device.</p>
+<p class="hint">Route sites, apps and services across multiple Wi-Fi networks from this device.</p>
 
 <h2>Proxy addresses</h2>
 <div class="card">
   <div class="row">
-    <div><div class="lbl">Automatic proxy (PAC)</div><div class="sub">Recommended for iOS, Android, macOS &amp; Windows browsers</div></div>
-    <button class="copy" data-copy="{pac_url}"><code>{pac_url}</code><span>Copy</span></button>
+    <div><div class="lbl">Manual HTTP / SOCKS5 proxy</div><div class="sub">Recommended for all apps, Store apps, CLIs &amp; desktop messengers (Host <code>{host}</code>, Port <code>{port}</code>)</div></div>
+    <button class="copy" data-copy="{proxy_addr}"><code>{proxy_addr}</code><span>Copy</span></button>
   </div>
   <div class="row">
-    <div><div class="lbl">HTTP / SOCKS5 proxy</div><div class="sub">For manual proxy or SOCKS5-UDP tunnel apps (voice/video calls)</div></div>
-    <button class="copy" data-copy="{proxy_addr}"><code>{proxy_addr}</code><span>Copy</span></button>
+    <div><div class="lbl">Automatic proxy (PAC)</div><div class="sub">Browser-focused auto-config (falls back to Direct off this hotspot)</div></div>
+    <button class="copy" data-copy="{pac_url}"><code>{pac_url}</code><span>Copy</span></button>
   </div>
 </div>
 
@@ -693,26 +858,26 @@ li+li{{margin-top:6px}}
 </div>
 <div class="card">
   <div class="panel on" id="p-ios"><ol>
-    <li>Open <strong>Settings &rarr; Wi-Fi</strong> and tap the <strong>(i)</strong> icon next to this hotspot.</li>
-    <li>Scroll to <strong>Configure Proxy</strong> &rarr; select <strong>Automatic</strong>.</li>
-    <li>Paste <code>{pac_url}</code> into <strong>URL</strong> and tap <strong>Save</strong>.</li>
+    <li>Open <strong>Settings &rarr; Wi-Fi</strong> and tap the <strong>(i)</strong> icon next to this hotspot (settings apply only to this SSID).</li>
+    <li>Scroll to <strong>Configure Proxy</strong> &rarr; select <strong>Manual</strong>, enter Server <code>{host}</code> and Port <code>{port}</code>, then tap <strong>Save</strong>.</li>
+    <li>Or choose <strong>Automatic</strong> and paste <code>{pac_url}</code> for browser-only routing.</li>
     <li>For UDP voice/video calls, use a SOCKS5-capable tunnel app pointed at <code>{proxy_addr}</code>.</li>
   </ol></div>
   <div class="panel" id="p-android"><ol>
-    <li>Open <strong>Settings &rarr; Network &amp; internet &rarr; Internet</strong> and tap the gear icon for this hotspot.</li>
-    <li>Tap <strong>Edit (pencil) &rarr; Advanced &rarr; Proxy</strong> and choose <strong>Proxy Auto-Config</strong>.</li>
-    <li>Paste <code>{pac_url}</code> into <strong>PAC URL</strong> and tap <strong>Save</strong>.</li>
+    <li>Open <strong>Settings &rarr; Network &amp; internet &rarr; Internet</strong> and tap the gear icon for this hotspot (settings apply only to this SSID).</li>
+    <li>Tap <strong>Edit (pencil) &rarr; Advanced &rarr; Proxy</strong> &rarr; choose <strong>Manual</strong>, enter Hostname <code>{host}</code> and Port <code>{port}</code>, then tap <strong>Save</strong>.</li>
+    <li>Or choose <strong>Proxy Auto-Config</strong> and paste <code>{pac_url}</code> for browser-only routing.</li>
     <li>For UDP voice/video calls or per-app routing, use a SOCKS5 tunnel app pointed at <code>{proxy_addr}</code>.</li>
   </ol></div>
   <div class="panel" id="p-macos"><ol>
-    <li>Open <strong>System Settings &rarr; Wi-Fi &rarr; Details&hellip; &rarr; Proxies</strong>.</li>
-    <li>Enable <strong>Auto proxy configuration</strong> and paste <code>{pac_url}</code>, then click <strong>OK</strong>.</li>
-    <li>For API clients or CLI tools, set their own proxy directly to <code>{proxy_addr}</code> or a dedicated network port above.</li>
+    <li>Open <strong>System Settings &rarr; Wi-Fi &rarr; Details&hellip; &rarr; Proxies</strong> (saved per Wi-Fi network).</li>
+    <li>Enable <strong>Web Proxy (HTTP)</strong> and <strong>Secure Web Proxy (HTTPS)</strong> with Server <code>{host}</code> and Port <code>{port}</code>, then click <strong>OK</strong>.</li>
+    <li>Or enable <strong>Auto proxy configuration</strong> with <code>{pac_url}</code>. For CLI tools, export <code>HTTP_PROXY=http://{proxy_addr}</code> and <code>HTTPS_PROXY=http://{proxy_addr}</code>.</li>
   </ol></div>
   <div class="panel" id="p-windows"><ol>
-    <li>Open <strong>Settings &rarr; Network &amp; internet &rarr; Proxy</strong>.</li>
-    <li>Next to <strong>Use setup script</strong>, click <strong>Set up</strong>, turn it on, and paste <code>{pac_url}</code>.</li>
-    <li>For API clients or CLI tools, set their own proxy directly to <code>{proxy_addr}</code> or a dedicated network port above.</li>
+    <li><strong>Recommended (automatic per-SSID):</strong> Open <strong>Wi-Fi Switcheroo &rarr; Hotspot Client</strong> on this PC, enable it, and pair this hotspot SSID. Windows proxy &amp; optional CLI env vars will turn on only on this hotspot and restore Direct automatically everywhere else.</li>
+    <li><strong>Manual (without installing):</strong> Open <strong>Settings &rarr; Network &amp; internet &rarr; Proxy &rarr; Manual proxy setup</strong>, set <code>{host}</code> port <code>{port}</code>, and turn it off when leaving this hotspot.</li>
+    <li>For browsers only, use <strong>Use setup script</strong> with <code>{pac_url}</code> (automatically falls back to Direct when off this hotspot).</li>
   </ol></div>
 </div>
 </main>
@@ -1190,6 +1355,47 @@ mod tests {
         let mut guarded = ProxyConfig::default();
         assert!(guarded.set_clients("0.0.0.0/0").is_err());
         assert!(guarded.set_clients("::/0").is_err());
+    }
+
+    #[test]
+    fn remaps_networks_and_guards_remote_pac() {
+        let mut proxy =
+            ProxyConfig { default_network: Some("Office-A".into()), ..ProxyConfig::default() };
+        proxy.routes.push(Route::new("whatsapp", "Office-A".into()).unwrap());
+        proxy.routes.push(Route::new("*.dev.example.com", "Dev-A".into()).unwrap());
+        proxy.add_pinned_port("Dev-A".into()).unwrap();
+        proxy.add_forward("db.example.com:5432", "Dev-A".into()).unwrap();
+
+        assert_eq!(proxy.remap_network("Dev-A", "Dev-B"), 3);
+        assert_eq!(proxy.routes[1].network, "Dev-B");
+        assert_eq!(proxy.ports[0].network, "Dev-B");
+        assert_eq!(proxy.forwards[0].network.as_deref(), Some("Dev-B"));
+        assert_eq!(proxy.default_network.as_deref(), Some("Office-A"));
+
+        let remote_pac = proxy.pac("192.168.137.1:8899".parse().unwrap(), true);
+        assert!(remote_pac.contains(
+            "if (!isInNet(myIpAddress(), \"192.168.137.0\", \"255.255.255.0\")) return \"DIRECT\";"
+        ));
+        let local_pac = proxy.pac("127.0.0.1:8899".parse().unwrap(), true);
+        assert!(!local_pac.contains("myIpAddress"));
+    }
+
+    #[test]
+    fn matches_and_round_trips_hotspot_client_config() {
+        let mut client = ClientConfig { enabled: true, cli_env: true, hotspots: Vec::new() };
+        client.add_hotspot("Office-Hotspot".into(), "192.168.137.1:8899").unwrap();
+        assert!(client.add_hotspot("office-hotspot".into(), "192.168.137.1:8899").is_err());
+        assert!(client.add_hotspot("Other".into(), "bad").is_err());
+
+        assert!(client.matching(&["Home-WiFi".into()]).is_none());
+        let matched = client.matching(&["office-hotspot".into()]).unwrap();
+        assert_eq!(matched.proxy, "192.168.137.1:8899");
+
+        let snippet = client.to_toml_snippet().unwrap();
+        assert_eq!(ClientConfig::from_toml_snippet(&snippet).unwrap(), client);
+
+        client.enabled = false;
+        assert!(client.matching(&["Office-Hotspot".into()]).is_none());
     }
 
     #[test]

@@ -26,6 +26,7 @@ use switcheroo_platform::{WifiError, apps, icons, shell, system};
 
 use crate::theme::{Theme, load_font};
 
+mod client;
 mod routes;
 
 actions!(settings, [FocusNext, FocusPrevious, CloseMenu]);
@@ -147,6 +148,7 @@ pub fn run() {
 enum Tab {
     Apps,
     Proxy,
+    Client,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -174,6 +176,7 @@ enum Menu {
     Network { rule: usize, slot: usize },
     AddFallback(usize),
     ProxyNetwork(routes::Choice),
+    ClientHotspots,
 }
 
 struct Settings {
@@ -219,6 +222,10 @@ struct Settings {
     qr_cache: Option<(String, Arc<RenderImage>)>,
     /// Feedback banner for Paste/Copy TOML actions `(is_ok, message)`.
     toml_notice: Option<(bool, SharedString)>,
+    /// Feedback banner for Hotspot Client tab actions `(is_ok, message)`.
+    client_notice: Option<(bool, SharedString)>,
+    /// Reachability of the active hotspot host proxy when this PC is on a paired hotspot.
+    client_proxy_reachable: Option<bool>,
     /// The button that copied something last.
     copied: Option<String>,
     starts_with_system: bool,
@@ -270,6 +277,8 @@ impl Settings {
             test_input: String::new(),
             qr_cache: None,
             toml_notice: None,
+            client_notice: None,
+            client_proxy_reachable: None,
             copied: None,
             starts_with_system: false,
             menu: None,
@@ -278,6 +287,8 @@ impl Settings {
         settings.reload();
         if settings.config.proxy.enabled {
             settings.tab = Tab::Proxy;
+        } else if settings.config.client.enabled {
+            settings.tab = Tab::Client;
         }
         settings
     }
@@ -299,32 +310,57 @@ impl Settings {
     }
 
     pub(super) fn probe_proxy(&mut self, delay_ms: u64, cx: &mut Context<Self>) {
-        if !self.config.proxy.enabled {
+        let proxy_enabled = self.config.proxy.enabled;
+        let port = self.config.proxy.listen.port();
+        let shared = self.config.proxy.is_shared();
+        let client_target = self.config.client.matching(&self.live).map(|rule| rule.proxy.clone());
+
+        if !proxy_enabled {
             self.proxy_health = ProxyHealth::Off;
             self.hotspot_active = false;
             self.firewall_state = system::FirewallState::Unknown;
+        } else {
+            self.proxy_health = ProxyHealth::Checking;
+        }
+        self.client_proxy_reachable = None;
+        if !proxy_enabled && client_target.is_none() {
             return;
         }
-        let port = self.config.proxy.listen.port();
-        let shared = self.config.proxy.is_shared();
-        self.proxy_health = ProxyHealth::Checking;
+        let expected_client = client_target.clone();
         let job = cx.background_spawn(async move {
             if delay_ms > 0 {
                 std::thread::sleep(Duration::from_millis(delay_ms));
             }
-            let health = check_local_proxy(port);
-            let hotspot = if shared { net::hotspot_active() } else { false };
-            let firewall =
-                if shared { system::firewall_state() } else { system::FirewallState::Unknown };
-            (health, hotspot, firewall)
+            let health = if proxy_enabled { check_local_proxy(port) } else { ProxyHealth::Off };
+            let hotspot = if proxy_enabled && shared { net::hotspot_active() } else { false };
+            let firewall = if proxy_enabled && shared {
+                system::firewall_state()
+            } else {
+                system::FirewallState::Unknown
+            };
+            let client_ok = client_target.as_deref().map(check_remote_proxy);
+            (health, hotspot, firewall, client_ok)
         });
         cx.spawn(async move |this, cx| {
-            let (health, hotspot, firewall) = job.await;
+            let (health, hotspot, firewall, client_ok) = job.await;
             let _ = this.update(cx, |this, cx| {
-                if this.config.proxy.enabled && this.config.proxy.listen.port() == port {
+                let mut changed = false;
+                if proxy_enabled
+                    && this.config.proxy.enabled
+                    && this.config.proxy.listen.port() == port
+                {
                     this.proxy_health = health;
                     this.hotspot_active = hotspot;
                     this.firewall_state = firewall;
+                    changed = true;
+                }
+                let current_target =
+                    this.config.client.matching(&this.live).map(|rule| rule.proxy.clone());
+                if expected_client.is_some() && current_target == expected_client {
+                    this.client_proxy_reachable = client_ok;
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
                 }
             });
@@ -1343,7 +1379,9 @@ impl Settings {
 
     fn header(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let subtitle = if self.config.proxy.enabled {
-            "Routing traffic across multiple Wi-Fi adapters at once."
+            "Host mode: routing traffic across multiple Wi-Fi adapters at once."
+        } else if self.config.client.enabled {
+            "Hotspot client mode: auto-enabling proxy only on paired hotspots."
         } else {
             "Automatic Wi-Fi switching per foreground app or browser site."
         };
@@ -1481,6 +1519,15 @@ impl Settings {
                 .when(proxy.enabled && proxy.is_shared(), |r| {
                     r.child(badge("HOTSPOT", theme.subtle, theme.border, theme.text))
                 })
+                .when(self.config.client.enabled, |r| {
+                    let matched = self.config.client.matching(&self.live).is_some();
+                    let (label, bg, border, fg) = if matched {
+                        ("CLIENT ACTIVE", theme.success_bg, theme.success, theme.success)
+                    } else {
+                        ("CLIENT STANDBY", theme.subtle, theme.border, theme.muted)
+                    };
+                    r.child(badge(label, bg, border, fg))
+                })
                 .child(badge(saved, theme.subtle, theme.divider, theme.muted)),
         )
     }
@@ -1488,7 +1535,10 @@ impl Settings {
     fn mode_tabs(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let apps_selected = self.tab == Tab::Apps;
         let proxy_selected = self.tab == Tab::Proxy;
+        let client_selected = self.tab == Tab::Client;
         let proxy_on = self.config.proxy.enabled;
+        let client_on = self.config.client.enabled;
+        let client_active = self.config.client.matching(&self.live).is_some();
         let rules_count = self.config.rules.len();
         let tab_item = |id: &'static str, selected: bool| {
             let base = div()
@@ -1528,7 +1578,7 @@ impl Settings {
             .bg(theme.subtle)
             .child(
                 tab_item("tab-apps", apps_selected)
-                    .child("App & Website Rules")
+                    .child("App Rules")
                     .when(rules_count > 0, |t| {
                         t.child(
                             div()
@@ -1557,7 +1607,7 @@ impl Settings {
                     .when(proxy_on, |t| {
                         t.child(div().size(px(7.)).flex_none().rounded_full().bg(theme.success))
                     })
-                    .child("Multi-Wi-Fi Proxy")
+                    .child("Multi-Wi-Fi Host")
                     .when(self.adapters > 1, |t| {
                         t.child(
                             div()
@@ -1575,8 +1625,30 @@ impl Settings {
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.commit_url_edit(cx);
+                        this.commit_edit(cx);
                         this.menu = None;
                         this.tab = Tab::Proxy;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                tab_item("tab-client", client_selected)
+                    .when(client_on, |t| {
+                        t.child(
+                            div().size(px(7.)).flex_none().rounded_full().bg(if client_active {
+                                theme.success
+                            } else {
+                                theme.warning
+                            }),
+                        )
+                    })
+                    .child("Hotspot Client")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.commit_url_edit(cx);
+                        this.commit_edit(cx);
+                        this.menu = None;
+                        this.tab = Tab::Client;
                         window.focus(&this.focus, cx);
                         cx.notify();
                     })),
@@ -2349,6 +2421,9 @@ impl Render for Settings {
                         })
                         .when(self.tab == Tab::Proxy, |page| {
                             page.child(self.routing(theme, window, cx))
+                        })
+                        .when(self.tab == Tab::Client, |page| {
+                            page.child(self.hotspot_client(theme, cx))
                         }),
                 ),
             )
@@ -2652,4 +2727,22 @@ fn check_local_proxy(port: u16) -> ProxyHealth {
     let n = stream.read(&mut buf).unwrap_or(0);
     let reply = String::from_utf8_lossy(&buf[..n]);
     if reply.contains("FindProxyForURL") { ProxyHealth::Running } else { ProxyHealth::PortInUse }
+}
+
+fn check_remote_proxy(proxy: &str) -> bool {
+    let Ok(address) = proxy.parse::<SocketAddr>() else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(450)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(450)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(450)));
+    let req = format!("GET /proxy.pac HTTP/1.1\r\nHost: {proxy}\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    String::from_utf8_lossy(&buf[..n]).contains("FindProxyForURL")
 }
