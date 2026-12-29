@@ -5,7 +5,9 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use switcheroo_core::{Config, Engine, Event, Network, Reason, RecentApps};
+use switcheroo_core::{
+    ClientConfig, Config, Engine, Event, HotspotRule, Network, Reason, RecentApps,
+};
 use switcheroo_platform::shell::{self, Handler, Input, MenuItem, Shell};
 use switcheroo_platform::wifi::Wifi;
 use switcheroo_platform::{WifiError, system};
@@ -87,6 +89,17 @@ struct Agent {
     /// Set when the last notification was about location access.
     needs_location: bool,
     proxy: Option<Proxy>,
+    client_config: ClientConfig,
+    /// Tracks the hotspot proxy we ourselves applied, so we only restore what we touched.
+    applied_hotspot: Option<(HotspotRule, bool)>,
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        if let Some((_, had_cli_env)) = self.applied_hotspot.take() {
+            let _ = system::clear_hotspot_proxy(had_cli_env);
+        }
+    }
 }
 
 impl Agent {
@@ -103,6 +116,8 @@ impl Agent {
             last_recorded: None,
             needs_location: false,
             proxy: None,
+            client_config: ClientConfig::default(),
+            applied_hotspot: None,
         };
         agent.reload(shell);
         // Starts listening for Wi-Fi events. If it fails now, it is tried again when needed.
@@ -110,6 +125,59 @@ impl Agent {
             log!("wifi: {error}");
         }
         agent
+    }
+
+    fn sync_hotspot_client(&mut self, shell: Shell) {
+        let connected: Vec<String> = self
+            .device
+            .with(Wifi::links)
+            .map(|links| {
+                links.into_iter().filter_map(|(_, c)| c).flat_map(|c| [c.profile, c.ssid]).collect()
+            })
+            .unwrap_or_default();
+        let wanted = self
+            .client_config
+            .matching(&connected)
+            .cloned()
+            .map(|rule| (rule, self.client_config.cli_env));
+        if wanted.is_none() && self.applied_hotspot.is_none() {
+            if let Some(had_cli_env) = system::stale_hotspot_proxy() {
+                let _ = system::clear_hotspot_proxy(had_cli_env);
+                log!("recovered stale hotspot proxy from previous session");
+            }
+            return;
+        }
+        if wanted == self.applied_hotspot {
+            return;
+        }
+        match wanted {
+            Some((rule, cli_env)) => {
+                // If CLI env was previously on and is now toggled off, clear old env vars first.
+                let clearing_cli =
+                    self.applied_hotspot.as_ref().is_some_and(|(_, prev)| *prev && !cli_env);
+                if clearing_cli {
+                    let _ = system::clear_hotspot_proxy(true);
+                }
+                match system::apply_hotspot_proxy(&rule.proxy, rule.use_pac, cli_env) {
+                    Ok(()) => {
+                        log!("hotspot client active: {} -> {}", rule.ssid, rule.proxy);
+                        self.applied_hotspot = Some((rule, cli_env));
+                    }
+                    Err(error) => {
+                        shell.notify(NAME, &format!("Could not apply hotspot proxy: {error}"));
+                    }
+                }
+            }
+            None => {
+                if let Some((_, had_cli_env)) = self.applied_hotspot.take() {
+                    if let Err(error) = system::clear_hotspot_proxy(had_cli_env) {
+                        shell.notify(NAME, &format!("Could not restore direct proxy: {error}"));
+                    } else {
+                        log!("hotspot client cleared; restored direct proxy");
+                    }
+                }
+            }
+        }
     }
 
     fn record_recent(&mut self, path: &PathBuf) {
@@ -129,6 +197,8 @@ impl Agent {
             Ok(mut config) => {
                 log!("{} rules", config.rules.len());
                 self.update_proxy(&config, shell);
+                self.client_config = config.client.clone();
+                self.sync_hotspot_client(shell);
                 if self.proxy.is_some() {
                     // The proxy needs each network to stay on its adapter, so the
                     // network must not follow the app in front as well.
@@ -229,7 +299,10 @@ impl Handler for Agent {
                 let app = app.map(|path| path.to_string_lossy().into_owned());
                 self.engine.app_changed(app, url, now);
             }
-            Input::NetworkChanged => self.engine.network_changed(now),
+            Input::NetworkChanged => {
+                self.engine.network_changed(now);
+                self.sync_hotspot_client(shell);
+            }
             Input::Timer => {}
             Input::SettingsSaved => self.reload(shell),
             Input::OpenSettings => open_settings(shell),
@@ -270,6 +343,9 @@ impl Handler for Agent {
                 format!("Proxy on {}", proxy.address())
             };
             items.push(MenuItem::Text(label));
+        }
+        if let Some((rule, _)) = &self.applied_hotspot {
+            items.push(MenuItem::Text(format!("Hotspot client: {} ({})", rule.ssid, rule.proxy)));
         }
         items.extend([
             MenuItem::Separator,

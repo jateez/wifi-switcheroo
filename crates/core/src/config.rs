@@ -6,7 +6,7 @@ use std::{fs, io};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ProxyConfig;
+use crate::{ClientConfig, ProxyConfig, ProxyProfile};
 
 pub const MIN_CHECK_SECONDS: u64 = 5;
 pub const MAX_CHECK_SECONDS: u64 = 86_400;
@@ -29,6 +29,12 @@ pub struct Config {
     pub appearance: Appearance,
     /// Sends connections through different Wi-Fi adapters at the same time.
     pub proxy: ProxyConfig,
+    /// Saved proxy configurations for different offices, branches, or travel areas.
+    #[serde(rename = "proxy_profile", default, skip_serializing_if = "Vec::is_empty")]
+    pub proxy_profiles: Vec<ProxyProfile>,
+    /// Automatic per-SSID Windows proxy settings when connecting to a Wi-Fi Switcheroo hotspot.
+    #[serde(default, skip_serializing_if = "ClientConfig::is_default")]
+    pub client: ClientConfig,
     #[serde(rename = "rule")]
     pub rules: Vec<Rule>,
 }
@@ -137,6 +143,8 @@ impl Default for Config {
             check_every_seconds: 30,
             appearance: Appearance::System,
             proxy: ProxyConfig::default(),
+            proxy_profiles: Vec::new(),
+            client: ClientConfig::default(),
             rules: Vec::new(),
         }
     }
