@@ -200,6 +200,11 @@ pub fn open_proxy_settings() {
     open_settings_page("ms-settings:network-proxy");
 }
 
+/// The page where the user can turn on Mobile hotspot for other devices.
+pub fn open_hotspot_settings() {
+    open_settings_page("ms-settings:network-mobilehotspot");
+}
+
 fn open_settings_page(page: &str) {
     let page = HSTRING::from(page);
     unsafe { ShellExecuteW(None, w!("open"), &page, None, None, SW_SHOWNORMAL) };

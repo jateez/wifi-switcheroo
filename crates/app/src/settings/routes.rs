@@ -2,7 +2,7 @@
 
 use gpui::{AnyElement, ClipboardItem};
 use switcheroo_core::proxy::{DATABASE_PORTS, HOTSPOT_ADDRESS};
-use switcheroo_core::{Forward, Route};
+use switcheroo_core::{Forward, PinnedPort, Route};
 
 use super::*;
 
@@ -11,6 +11,7 @@ use super::*;
 pub(super) enum Field {
     NewRoute,
     Route(usize),
+    PinnedPort(usize),
     NewForward,
     ForwardTo(usize),
     ForwardPort(usize),
@@ -21,6 +22,7 @@ pub(super) enum Field {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Choice {
     Route(usize),
+    Pinned(usize),
     Forward(usize),
     Default,
 }
@@ -42,6 +44,9 @@ impl Settings {
         let draft = match field {
             Field::NewRoute | Field::NewForward => String::new(),
             Field::Route(i) => proxy.routes.get(i).map(Route::targets).unwrap_or_default(),
+            Field::PinnedPort(i) => {
+                proxy.ports.get(i).map(|p| p.listen.port().to_string()).unwrap_or_default()
+            }
             Field::ForwardTo(i) => proxy.forwards.get(i).map(|f| f.to.clone()).unwrap_or_default(),
             Field::ForwardPort(i) => {
                 proxy.forwards.get(i).map(|f| f.listen.port().to_string()).unwrap_or_default()
@@ -74,6 +79,7 @@ impl Settings {
                 Some(route) => route.set_targets(&edit.draft),
                 None => Ok(()),
             },
+            (Field::PinnedPort(i), _) => proxy.set_pinned_port(i, &edit.draft),
             (Field::ForwardTo(i), _) => match proxy.forwards.get_mut(i) {
                 Some(forward) => forward.set_target(&edit.draft),
                 None => Ok(()),
@@ -118,6 +124,11 @@ impl Settings {
             "backspace" if modifiers.control => edit.draft.clear(),
             "backspace" => {
                 edit.draft.pop();
+            }
+            "c" if modifiers.control => {
+                if !edit.draft.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(edit.draft.clone()));
+                }
             }
             "v" if modifiers.control => {
                 let text = cx.read_from_clipboard().and_then(|item| item.text());
@@ -169,7 +180,12 @@ impl Settings {
                     route.network = name;
                 }
             }
-            (Choice::Route(_), None) => {}
+            (Choice::Pinned(i), Some(name)) => {
+                if let Some(pinned) = proxy.ports.get_mut(i) {
+                    pinned.network = name;
+                }
+            }
+            (Choice::Route(_) | Choice::Pinned(_), None) => {}
             (Choice::Forward(i), name) => {
                 if let Some(forward) = proxy.forwards.get_mut(i) {
                     forward.network = name;
@@ -191,6 +207,7 @@ impl Settings {
         let id: ElementId = match field {
             Field::NewRoute => "new-route".into(),
             Field::Route(i) => ("route", i).into(),
+            Field::PinnedPort(i) => ("pinned-port", i).into(),
             Field::NewForward => "new-forward".into(),
             Field::ForwardTo(i) => ("forward-to", i).into(),
             Field::ForwardPort(i) => ("forward-port", i).into(),
@@ -258,6 +275,7 @@ impl Settings {
     ) -> Div {
         let id = match choice {
             Choice::Route(i) => ("route-network", i),
+            Choice::Pinned(i) => ("pinned-network", i),
             Choice::Forward(i) => ("forward-network", i),
             Choice::Default => ("default-network", 0),
         };
@@ -267,7 +285,7 @@ impl Settings {
         };
         let is_missing = current.is_some_and(|name| !self.networks.iter().any(|n| n == name));
         let menu = (self.menu == Some(Menu::ProxyNetwork(choice))).then(|| {
-            let choices = (!matches!(choice, Choice::Route(_)))
+            let choices = (!matches!(choice, Choice::Route(_) | Choice::Pinned(_)))
                 .then_some(None)
                 .into_iter()
                 .chain(self.networks.iter().cloned().map(Some));
@@ -501,17 +519,20 @@ impl Settings {
         Some(div().px_4().pb_3().text_xs().text_color(theme.warning).child(text))
     }
 
-    fn forward_rows(&self, theme: Theme, cx: &mut Context<Self>) -> Vec<Div> {
-        const HINT: &str = "db.example.com:5432";
-        const LABEL: &str = "Server and port to connect to";
+    fn pinned_rows(&self, theme: Theme, cx: &mut Context<Self>) -> Vec<Div> {
+        let host_label = if self.config.proxy.is_shared() {
+            format!("{HOTSPOT_ADDRESS}:")
+        } else {
+            "127.0.0.1:".to_owned()
+        };
         let mut rows = Vec::new();
-        if self.is_editing(Field::NewForward) {
-            rows.push(self.new_row(Field::NewForward, HINT, LABEL, theme, cx));
-        }
-        for (i, forward) in self.config.proxy.forwards.iter().enumerate() {
-            let (port, to) = (Field::ForwardPort(i), Field::ForwardTo(i));
-            let Forward { listen, network, .. } = forward;
+        for (i, pinned) in self.config.proxy.ports.iter().enumerate() {
+            let PinnedPort { listen, network } = pinned;
+            let field = Field::PinnedPort(i);
             let port_text = listen.port().to_string();
+            let copy_addr = format!("{host_label}{port_text}");
+            let copy_key = format!("copy-pinned-{i}");
+            let was_copied = self.copied.as_deref() == Some(copy_key.as_str());
             rows.push(
                 div()
                     .flex_none()
@@ -527,7 +548,98 @@ impl Settings {
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .child(caption_text("localhost:", theme))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted)
+                                            .child(host_label.clone()),
+                                    )
+                                    .child(div().flex().w(px(64.)).child(self.text_box(
+                                        field,
+                                        port_text,
+                                        "8900",
+                                        "Dedicated proxy port",
+                                        theme,
+                                        cx,
+                                    )))
+                                    .child(caption_text("\u{2192}", theme)),
+                            )
+                            .child(self.network_choice(Choice::Pinned(i), Some(network), theme, cx))
+                            .child(div().flex_1())
+                            .child(
+                                button(("copy-pinned", i), theme)
+                                    .flex_none()
+                                    .aria_label(format!("Copy {copy_addr}"))
+                                    .when(was_copied, |b| {
+                                        b.border_color(theme.success).text_color(theme.success)
+                                    })
+                                    .child(if was_copied { "Copied \u{2713}" } else { "Copy" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_addr.clone(),
+                                        ));
+                                        this.copied = Some(copy_key.clone());
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(self.remove_button(
+                                ("remove-pinned", i),
+                                theme,
+                                cx,
+                                move |proxy| {
+                                    if i < proxy.ports.len() {
+                                        proxy.ports.remove(i);
+                                    }
+                                },
+                            )),
+                    )
+                    .children(self.edit_error(&[field], theme))
+                    .children(self.missing_note(&[network.as_str()], theme)),
+            );
+        }
+        rows
+    }
+
+    fn forward_rows(&self, theme: Theme, cx: &mut Context<Self>) -> Vec<Div> {
+        const HINT: &str = "db.example.com:5432";
+        const LABEL: &str = "Server and port to connect to";
+        let host_label = if self.config.proxy.is_shared() {
+            format!("{HOTSPOT_ADDRESS}:")
+        } else {
+            "127.0.0.1:".to_owned()
+        };
+        let mut rows = Vec::new();
+        if self.is_editing(Field::NewForward) {
+            rows.push(self.new_row(Field::NewForward, HINT, LABEL, theme, cx));
+        }
+        for (i, forward) in self.config.proxy.forwards.iter().enumerate() {
+            let (port, to) = (Field::ForwardPort(i), Field::ForwardTo(i));
+            let Forward { listen, network, .. } = forward;
+            let port_text = listen.port().to_string();
+            let copy_addr = format!("{host_label}{port_text}");
+            let copy_key = format!("copy-forward-{i}");
+            let was_copied = self.copied.as_deref() == Some(copy_key.as_str());
+            rows.push(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .border_t_1()
+                    .border_color(theme.divider)
+                    .child(
+                        row(theme, true)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted)
+                                            .child(host_label.clone()),
+                                    )
                                     .child(div().flex().w(px(64.)).child(self.text_box(
                                         port,
                                         port_text,
@@ -555,16 +667,43 @@ impl Settings {
                         div()
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap_3()
                             .px_4()
                             .pb_3()
-                            .child(caption_text("through", theme))
-                            .child(self.network_choice(
-                                Choice::Forward(i),
-                                network.as_deref(),
-                                theme,
-                                cx,
-                            )),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(caption_text("through", theme))
+                                    .child(self.network_choice(
+                                        Choice::Forward(i),
+                                        network.as_deref(),
+                                        theme,
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                button(("copy-forward", i), theme)
+                                    .flex_none()
+                                    .aria_label(format!("Copy {copy_addr}"))
+                                    .when(was_copied, |b| {
+                                        b.border_color(theme.success).text_color(theme.success)
+                                    })
+                                    .child(if was_copied {
+                                        "Copied \u{2713}".to_owned()
+                                    } else {
+                                        format!("Copy {copy_addr}")
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_addr.clone(),
+                                        ));
+                                        this.copied = Some(copy_key.clone());
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .children(
                         self.missing_note(
@@ -622,16 +761,23 @@ impl Settings {
         cx: &mut Context<Self>,
     ) -> Div {
         let copied = text.clone();
-        let label = if self.copied == Some(id) { "Copied" } else { "Copy" };
+        let was_copied = self.copied.as_deref() == Some(id);
+        let label = if was_copied { "Copied \u{2713}" } else { "Copy" };
         row(theme, false).child(setting(title, detail, theme)).child(
             button(id, theme)
                 .flex_none()
                 .aria_label(format!("Copy {text}"))
+                .when(was_copied, |b| b.border_color(theme.success))
                 .child(text)
-                .child(div().ml_2().text_color(theme.muted).child(label))
+                .child(
+                    div()
+                        .ml_2()
+                        .text_color(if was_copied { theme.success } else { theme.muted })
+                        .child(label),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-                    this.copied = Some(id);
+                    this.copied = Some(id.to_owned());
                     cx.notify();
                 })),
         )
@@ -640,19 +786,19 @@ impl Settings {
     pub(super) fn routing(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
         let proxy = &self.config.proxy;
         let port = proxy.listen.port();
-        let is_shared = !proxy.listen.ip().is_loopback();
+        let is_shared = proxy.is_shared();
         let has_whatsapp =
             proxy.routes.iter().any(|r| r.hosts.iter().any(|h| h.eq_ignore_ascii_case("whatsapp")));
         let has_databases = proxy.routes.iter().any(|r| !r.ports.is_empty());
         let section = div().flex_none().flex().flex_col().gap_3().child(heading(
             "Two Wi-Fi networks at once",
-            "Needs two Wi-Fi adapters. Each site, IP or port goes through the network you pick.",
+            "Use two Wi-Fi adapters simultaneously and route each site, app, or port to the right network.",
             theme,
         ));
         let switch_row = row(theme, true)
             .child(setting(
                 "Routing proxy",
-                "App rules above then apply per connection instead of switching the whole PC.",
+                "Runs an HTTP + SOCKS5 (TCP/UDP) proxy that binds each connection to its chosen Wi-Fi adapter.",
                 theme,
             ))
             .child(switch("proxy", "Routing proxy", proxy.enabled, theme).on_click(cx.listener(
@@ -681,7 +827,11 @@ impl Settings {
             .child(
                 row(theme, true)
                     .flex_wrap()
-                    .child(setting("Routes", "The most specific one wins.", theme))
+                    .child(setting(
+                        "Routes",
+                        "The most specific domain, IP, CIDR, or port wins.",
+                        theme,
+                    ))
                     .when(!has_whatsapp, |row| {
                         row.child(preset("add-whatsapp", "+ WhatsApp", "whatsapp".into(), cx))
                     })
@@ -697,7 +847,11 @@ impl Settings {
             .children(self.route_rows(theme, cx))
             .child(
                 row(theme, false)
-                    .child(setting("Everything else", "Sites without a route.", theme))
+                    .child(setting(
+                        "Everything else",
+                        "Default Wi-Fi for traffic without a route.",
+                        theme,
+                    ))
                     .child(self.network_choice(
                         Choice::Default,
                         proxy.default_network.as_deref(),
@@ -705,12 +859,36 @@ impl Settings {
                         cx,
                     )),
             );
+        let pinned_ports = card(theme)
+            .child(
+                row(theme, true)
+                    .child(setting(
+                        "Dedicated network ports",
+                        "Pin an extra HTTP/SOCKS5 port to one Wi-Fi — ideal for API clients or apps on other devices.",
+                        theme,
+                    ))
+                    .child(button("add-pinned", theme).child("+ Pin network").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            let Some(network) = this.network_for_new_rule() else {
+                                this.problem = Some(
+                                    "Connect to a Wi-Fi network first, so Windows saves it.".into(),
+                                );
+                                cx.notify();
+                                return;
+                            };
+                            this.change_proxy(cx, |proxy| {
+                                let _ = proxy.add_pinned_port(network);
+                            });
+                        }),
+                    )),
+            )
+            .children(self.pinned_rows(theme, cx));
         let forwards = card(theme)
             .child(
                 row(theme, true)
                     .child(setting(
                         "Port forwards",
-                        "For database tools and other apps that cannot use a proxy.",
+                        "Direct TCP ports for database tools and apps that cannot use a proxy.",
                         theme,
                     ))
                     .child(button("add-forward", theme).child("+ Add port").on_click(cx.listener(
@@ -722,16 +900,24 @@ impl Settings {
             .child(
                 self.copy_row(
                     "copy-local",
-                    "This PC",
-                    "Last step: copy this and paste it as the setup script in Windows.",
+                    "This PC (PAC script)",
+                    "Paste as the setup script in Windows Proxy settings.",
                     format!("http://127.0.0.1:{port}/proxy.pac"),
                     theme,
                     cx,
                 )
                 .border_t_0(),
             )
+            .child(self.copy_row(
+                "copy-local-proxy",
+                "This PC (HTTP / SOCKS5)",
+                "Use directly inside apps, browsers, or CLI tools.",
+                format!("127.0.0.1:{port}"),
+                theme,
+                cx,
+            ))
             .child(
-                div().flex().px_4().pb_3().child(
+                div().flex().flex_wrap().gap_2().px_4().pb_3().child(
                     button("open-proxy", theme)
                         .child("Open Windows proxy settings")
                         .on_click(|_, _, _| system::open_proxy_settings()),
@@ -740,11 +926,11 @@ impl Settings {
             .child(
                 row(theme, false)
                     .child(setting(
-                        "Other devices",
-                        "Let phones and computers on this PC's hotspot use the proxy.",
+                        "Share with other devices",
+                        "Allow phones and laptops (iOS, Android, macOS, Windows) on this PC's hotspot to use the proxy, pinned ports, and forwards.",
                         theme,
                     ))
-                    .child(switch("share", "Other devices", is_shared, theme).on_click(
+                    .child(switch("share", "Share with other devices", is_shared, theme).on_click(
                         cx.listener(move |this, _, _, cx| {
                             this.change_proxy(cx, |proxy| proxy.set_shared(!is_shared));
                         }),
@@ -771,17 +957,41 @@ impl Settings {
                 )
                 .children(self.edit_error(&[Field::Clients], theme))
                 .child(self.copy_row(
+                    "copy-setup-page",
+                    "Device setup page",
+                    "Open this in Safari or Chrome on a connected phone or laptop for 1-tap copy and OS steps.",
+                    format!("http://{HOTSPOT_ADDRESS}:{port}"),
+                    theme,
+                    cx,
+                ))
+                .child(self.copy_row(
                     "copy-hotspot",
-                    "On the device",
+                    "Hotspot PAC URL",
                     "Paste as the automatic proxy URL of the hotspot Wi-Fi.",
                     format!("http://{HOTSPOT_ADDRESS}:{port}/proxy.pac"),
                     theme,
                     cx,
                 ))
+                .child(self.copy_row(
+                    "copy-hotspot-proxy",
+                    "Hotspot HTTP / SOCKS5",
+                    "For manual proxy, API clients, or SOCKS5-UDP call tunnels.",
+                    format!("{HOTSPOT_ADDRESS}:{port}"),
+                    theme,
+                    cx,
+                ))
+                .child(
+                    div().flex().flex_wrap().gap_2().px_4().pb_3().child(
+                        button("open-hotspot", theme)
+                            .child("Open Mobile hotspot settings")
+                            .on_click(|_, _, _| system::open_hotspot_settings()),
+                    ),
+                )
             });
         section
             .child(card(theme).child(switch_row).children(warning))
             .child(routes)
+            .child(pinned_ports)
             .child(forwards)
             .child(devices)
     }

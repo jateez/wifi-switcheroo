@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle, Scope};
 use std::time::{Duration, Instant};
 
 use switcheroo_core::proxy::{Request, free_adapter, parse_http, parse_udp, udp_header};
-use switcheroo_core::{Config, Forward, ProxyConfig};
+use switcheroo_core::{Config, Forward, PinnedPort, ProxyConfig};
 use switcheroo_platform::net::{self, Adapter};
 use switcheroo_platform::wifi::Wifi;
 const MAX_CONNECTIONS: usize = 512;
@@ -38,9 +38,17 @@ const MAX_UDP_TARGETS: usize = 1024;
 /// A running proxy. Stops accepting connections when dropped.
 pub struct Proxy {
     shared: Arc<Shared>,
-    /// The proxy itself comes first, then the forwarded ports.
+    /// The main proxy comes first, then any pinned ports and forwards.
     listeners: Vec<(SocketAddr, JoinHandle<()>)>,
+    ports: Vec<PinnedPort>,
     forwards: Vec<Forward>,
+}
+
+#[derive(Clone)]
+enum ListenerKind {
+    Main,
+    Pinned(String),
+    Forward(Forward),
 }
 
 struct Shared {
@@ -58,14 +66,18 @@ impl Proxy {
             TcpListener::bind(address)
                 .map_err(|e| io::Error::new(e.kind(), format!("cannot listen on {address}: {e}")))
         };
+        let pinned_ports = config.proxy.ports.clone();
         let forwards = config.proxy.forwards.clone();
         // Everything has to work before the first connection is accepted.
-        let mut ports = vec![(listen(config.proxy.listen)?, None)];
+        let mut listeners = vec![(listen(config.proxy.listen)?, ListenerKind::Main)];
+        for pinned in &pinned_ports {
+            listeners.push((listen(pinned.listen)?, ListenerKind::Pinned(pinned.network.clone())));
+        }
         for forward in &forwards {
             if forward.target().is_none() {
                 return Err(io::Error::other(format!("`{}` is not host:port", forward.to)));
             }
-            ports.push((listen(forward.listen)?, Some(forward.clone())));
+            listeners.push((listen(forward.listen)?, ListenerKind::Forward(forward.clone())));
         }
         let shared = Arc::new(Shared {
             config: RwLock::new(config),
@@ -74,13 +86,13 @@ impl Proxy {
             active: AtomicUsize::new(0),
             verbose,
         });
-        let mut proxy = Self { shared, listeners: Vec::new(), forwards };
-        for (listener, forward) in ports {
+        let mut proxy = Self { shared, listeners: Vec::new(), ports: pinned_ports, forwards };
+        for (listener, kind) in listeners {
             let address = listener.local_addr()?;
             let shared = proxy.shared.clone();
             let thread = thread::Builder::new()
                 .name("proxy".into())
-                .spawn(move || accept_all(&listener, forward.as_ref(), &shared))?;
+                .spawn(move || accept_all(&listener, &kind, &shared))?;
             proxy.listeners.push((address, thread));
         }
         Ok(proxy)
@@ -90,9 +102,16 @@ impl Proxy {
         self.listeners[0].0
     }
 
+    pub fn pinned_count(&self) -> usize {
+        self.ports.len()
+    }
+
     /// True if `set_config` is enough for these settings, without a restart.
     pub fn listens_for(&self, config: &ProxyConfig) -> bool {
-        config.enabled && config.listen == self.address() && config.forwards == self.forwards
+        config.enabled
+            && config.listen == self.address()
+            && config.ports == self.ports
+            && config.forwards == self.forwards
     }
 
     /// Applies new rules to new connections, without closing the open ones.
@@ -123,7 +142,7 @@ impl Drop for Proxy {
     }
 }
 
-fn accept_all(listener: &TcpListener, forward: Option<&Forward>, shared: &Arc<Shared>) {
+fn accept_all(listener: &TcpListener, kind: &ListenerKind, shared: &Arc<Shared>) {
     loop {
         let accepted = listener.accept();
         if shared.stopping.load(Ordering::SeqCst) {
@@ -142,12 +161,15 @@ fn accept_all(listener: &TcpListener, forward: Option<&Forward>, shared: &Arc<Sh
             continue;
         }
         let guard = Active(shared.clone());
-        let forward = forward.cloned();
+        let kind = kind.clone();
         let _ = thread::Builder::new().spawn(move || {
             let caller = Caller::of(&client, from);
-            let _ = match forward {
-                Some(forward) => serve_forward(client, &caller, &forward, &guard.0),
-                None => serve(client, &caller, &guard.0),
+            let _ = match kind {
+                ListenerKind::Main => serve(client, &caller, None, &guard.0),
+                ListenerKind::Pinned(network) => serve(client, &caller, Some(&network), &guard.0),
+                ListenerKind::Forward(forward) => {
+                    serve_forward(client, &caller, &forward, &guard.0)
+                }
             };
         });
     }
@@ -201,7 +223,12 @@ enum Reply {
     Socks,
 }
 
-fn serve(mut client: TcpStream, caller: &Caller, shared: &Shared) -> io::Result<()> {
+fn serve(
+    mut client: TcpStream,
+    caller: &Caller,
+    pinned: Option<&str>,
+    shared: &Shared,
+) -> io::Result<()> {
     client.set_read_timeout(Some(HANDSHAKE))?;
     client.set_write_timeout(Some(HANDSHAKE))?;
     let _ = client.set_nodelay(true);
@@ -214,7 +241,7 @@ fn serve(mut client: TcpStream, caller: &Caller, shared: &Shared) -> io::Result<
     let (host, port, reply) = if first[0] == 5 {
         match read_socks(&mut client)? {
             Socks::Connect(host, port) => (host, port, Reply::Socks),
-            Socks::Udp => return serve_udp(client, caller, shared),
+            Socks::Udp => return serve_udp(client, caller, pinned, shared),
         }
     } else {
         let mut head = Vec::new();
@@ -223,12 +250,16 @@ fn serve(mut client: TcpStream, caller: &Caller, shared: &Shared) -> io::Result<
         match parse_http(&head) {
             Some(Request::Connect { host, port }) => (host, port, Reply::Tunnel),
             Some(Request::Forward { host, port, head }) => (host, port, Reply::Forward(head)),
-            Some(Request::Pac) => return send_pac(&mut client, caller, shared),
+            Some(Request::Pac) => return send_pac(&mut client, caller, pinned.is_some(), shared),
+            Some(Request::SetupPage) => return send_setup_page(&mut client, shared),
             None => return refuse(&mut client, "400 Bad Request", "Not a proxy request."),
         }
     };
 
-    let networks = shared.config().proxy_networks(&host, port, caller.app.as_deref());
+    let networks = match pinned {
+        Some(network) => vec![network.to_owned()],
+        None => shared.config().proxy_networks(&host, port, caller.app.as_deref()),
+    };
     let mut server = match open(&host, port, &networks, caller, shared) {
         Ok(server) => server,
         Err(problem) => {
@@ -268,19 +299,41 @@ fn serve_forward(
     }
 }
 
-fn send_pac(client: &mut TcpStream, caller: &Caller, shared: &Shared) -> io::Result<()> {
+fn send_pac(
+    client: &mut TcpStream,
+    caller: &Caller,
+    force_all: bool,
+    shared: &Shared,
+) -> io::Result<()> {
     // The address this device used to get here is one it can use for the proxy too.
     let address = client.local_addr()?;
     let address = SocketAddr::new(address.ip().to_canonical(), address.port());
     let config = shared.config();
     // App rules need every connection, because only the proxy knows which app it is from.
-    let everything =
-        config.proxy.default_network.is_some() || (caller.is_local && !config.rules.is_empty());
+    let everything = force_all
+        || config.proxy.default_network.is_some()
+        || (caller.is_local && !config.rules.is_empty());
     let script = config.proxy.pac(address, everything);
     let answer = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\n\
          Content-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{script}",
         script.len()
+    );
+    client.write_all(answer.as_bytes())
+}
+
+fn send_setup_page(client: &mut TcpStream, shared: &Shared) -> io::Result<()> {
+    let local = client.local_addr()?;
+    let config = shared.config();
+    // Always show the main proxy port in the setup guide even if opened on a pinned port.
+    let main_port =
+        if config.proxy.listen.port() == 0 { local.port() } else { config.proxy.listen.port() };
+    let address = SocketAddr::new(local.ip().to_canonical(), main_port);
+    let body = config.proxy.setup_page(address);
+    let answer = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{body}",
+        body.len()
     );
     client.write_all(answer.as_bytes())
 }
@@ -420,7 +473,12 @@ fn open(
 }
 
 /// Relays UDP packets until the client closes its TCP connection.
-fn serve_udp(mut client: TcpStream, caller: &Caller, shared: &Shared) -> io::Result<()> {
+fn serve_udp(
+    mut client: TcpStream,
+    caller: &Caller,
+    pinned: Option<&str>,
+    shared: &Shared,
+) -> io::Result<()> {
     let IpAddr::V4(address) = client.local_addr()?.ip().to_canonical() else {
         return client.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]);
     };
@@ -436,7 +494,7 @@ fn serve_udp(mut client: TcpStream, caller: &Caller, shared: &Shared) -> io::Res
     let relay = UdpRelay { inside, client: OnceLock::new(), done: AtomicBool::new(false) };
     thread::scope(|scope| {
         let started =
-            thread::Builder::new().spawn_scoped(scope, || relay.run(scope, caller, shared));
+            thread::Builder::new().spawn_scoped(scope, || relay.run(scope, caller, pinned, shared));
         if started.is_ok() {
             let mut unused = [0; 256];
             while client.read(&mut unused).is_ok_and(|read| read > 0) {}
@@ -467,6 +525,7 @@ impl UdpRelay {
         &'scope self,
         scope: &'scope Scope<'scope, '_>,
         caller: &Caller,
+        pinned: Option<&str>,
         shared: &'scope Shared,
     ) {
         let mut targets: HashMap<(String, u16), UdpTarget> = HashMap::new();
@@ -493,7 +552,7 @@ impl UdpRelay {
                 if targets.len() >= MAX_UDP_TARGETS {
                     targets.clear();
                 }
-                let target = self.open(scope, &key.0, port, &mut outside, caller, shared);
+                let target = self.open(scope, &key.0, port, &mut outside, caller, pinned, shared);
                 let target = target.map_err(|problem| {
                     shared.log(format_args!("udp {}:{port} FAILED: {problem}", key.0));
                     Instant::now()
@@ -509,6 +568,7 @@ impl UdpRelay {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open<'scope>(
         &'scope self,
         scope: &'scope Scope<'scope, '_>,
@@ -516,9 +576,13 @@ impl UdpRelay {
         port: u16,
         outside: &mut Vec<(Option<Adapter>, Arc<UdpSocket>)>,
         caller: &Caller,
+        pinned: Option<&str>,
         shared: &'scope Shared,
     ) -> Result<(Arc<UdpSocket>, SocketAddrV4), String> {
-        let networks = shared.config().proxy_networks(host, port, caller.app.as_deref());
+        let networks = match pinned {
+            Some(network) => vec![network.to_owned()],
+            None => shared.config().proxy_networks(host, port, caller.app.as_deref()),
+        };
         let target = find(host, &networks, caller, shared)?;
         let address = target.addresses.first().ok_or("the name has no address")?;
         let address = SocketAddrV4::new(*address, port);
@@ -835,13 +899,36 @@ mod tests {
     }
 
     #[test]
-    fn serves_automatic_settings() {
+    fn serves_automatic_settings_and_setup_page() {
         let proxy = proxy(Config::default());
-        let answer = exchange(&proxy, &[b"GET /proxy.pac HTTP/1.1\r\nHost: x\r\n\r\n"]);
-        let answer = String::from_utf8(answer).unwrap();
-        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(answer.contains("application/x-ns-proxy-autoconfig"));
-        assert!(answer.contains(&format!("PROXY {}", proxy.address())));
+        let pac =
+            String::from_utf8(exchange(&proxy, &[b"GET /proxy.pac HTTP/1.1\r\nHost: x\r\n\r\n"]))
+                .unwrap();
+        assert!(pac.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(pac.contains("application/x-ns-proxy-autoconfig"));
+        assert!(pac.contains(&format!("PROXY {}", proxy.address())));
+
+        let page =
+            String::from_utf8(exchange(&proxy, &[b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"])).unwrap();
+        assert!(page.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(page.contains("text/html"));
+        assert!(page.contains(&format!("http://{}/proxy.pac", proxy.address())));
+    }
+
+    #[test]
+    fn listens_on_pinned_ports() {
+        let listen = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut config = Config::default();
+        config.proxy.ports = vec![PinnedPort { listen, network: "Office-Dev".into() }];
+        let _proxy = proxy(config);
+        let mut stream = TcpStream::connect(listen).unwrap();
+        stream.write_all(b"GET /proxy.pac HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        let text = String::from_utf8(answer).unwrap();
+        assert!(text.contains(&format!("PROXY {listen}")));
+        assert!(text.ends_with("return proxy;\n}\n"));
     }
 
     #[test]

@@ -241,9 +241,17 @@ impl Handler for Agent {
     }
 
     fn menu(&mut self) -> Vec<MenuItem> {
-        let network = match self.device.with(Wifi::current) {
-            Ok(Some(connection)) => format!("Connected to {}", connection.ssid),
-            Ok(None) => "Not connected".to_owned(),
+        let network = match self.device.with(Wifi::links) {
+            Ok(links) => {
+                let mut names: Vec<String> =
+                    links.into_iter().filter_map(|(_, c)| Some(c?.ssid)).collect();
+                names.dedup();
+                if names.is_empty() {
+                    "Not connected".to_owned()
+                } else {
+                    format!("Connected to {}", names.join(" + "))
+                }
+            }
             Err(WifiError::LocationDenied) => "Location access is off".to_owned(),
             Err(error) => error.to_string(),
         };
@@ -251,7 +259,17 @@ impl Handler for Agent {
             |id, label: &str, checked| MenuItem::Command { id, label: label.to_owned(), checked };
         let mut items = vec![MenuItem::Text(network)];
         if let Some(proxy) = &self.proxy {
-            items.push(MenuItem::Text(format!("Proxy on {}", proxy.address())));
+            let extra = proxy.pinned_count();
+            let label = if extra > 0 {
+                format!(
+                    "Proxy on {} (+{extra} pinned port{})",
+                    proxy.address(),
+                    if extra == 1 { "" } else { "s" }
+                )
+            } else {
+                format!("Proxy on {}", proxy.address())
+            };
+            items.push(MenuItem::Text(label));
         }
         items.extend([
             MenuItem::Separator,

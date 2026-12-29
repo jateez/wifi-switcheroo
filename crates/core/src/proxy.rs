@@ -39,8 +39,20 @@ pub struct ProxyConfig {
     pub default_network: Option<String>,
     #[serde(rename = "route", skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<Route>,
+    #[serde(rename = "port", skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<PinnedPort>,
     #[serde(rename = "forward", skip_serializing_if = "Vec::is_empty")]
     pub forwards: Vec<Forward>,
+}
+
+/// An extra HTTP and SOCKS5 proxy port pinned to one saved Wi-Fi network.
+///
+/// Useful for API clients, CLI tools, or apps on other devices that have their
+/// own proxy setting and need every request to go through one network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedPort {
+    pub listen: SocketAddr,
+    pub network: String,
 }
 
 /// Sends some destinations through one saved Wi-Fi network.
@@ -274,12 +286,21 @@ impl Default for ProxyConfig {
             clients: Vec::new(),
             default_network: None,
             routes: Vec::new(),
+            ports: Vec::new(),
             forwards: Vec::new(),
         }
     }
 }
 
 impl ProxyConfig {
+    pub fn is_shared(&self) -> bool {
+        !self.listen.ip().is_loopback()
+    }
+
+    fn bind_ip(&self) -> IpAddr {
+        if self.is_shared() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv4Addr::LOCALHOST.into() }
+    }
+
     pub fn clients_text(&self) -> String {
         self.clients.iter().map(Cidr::to_string).collect::<Vec<_>>().join(", ")
     }
@@ -296,18 +317,49 @@ impl ProxyConfig {
         Ok(())
     }
 
-    /// Opens the proxy to other devices, or closes it. Keeps the list for next time.
+    /// Opens the proxy, pinned ports and forwards to other devices, or closes them.
+    /// Keeps the allowed list for next time.
     pub fn set_shared(&mut self, shared: bool) {
-        let address = if shared { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
-        self.listen.set_ip(address.into());
+        let address: IpAddr =
+            if shared { Ipv4Addr::UNSPECIFIED.into() } else { Ipv4Addr::LOCALHOST.into() };
+        self.listen.set_ip(address);
+        for pinned in &mut self.ports {
+            pinned.listen.set_ip(address);
+        }
+        for forward in &mut self.forwards {
+            forward.listen.set_ip(address);
+        }
         if shared && self.clients.is_empty() {
             self.clients.push(HOTSPOT_DEVICES);
         }
     }
 
+    /// Adds a dedicated HTTP/SOCKS5 proxy port pinned to `network`.
+    pub fn add_pinned_port(&mut self, network: String) -> Result<(), String> {
+        let first = self.listen.port().saturating_add(1).max(1024);
+        let free = (first..=u16::MAX).chain(1024..first).find(|port| !self.uses_port(*port));
+        let port = free.ok_or("All ports are in use.")?;
+        let listen = SocketAddr::new(self.bind_ip(), port);
+        self.ports.insert(0, PinnedPort { listen, network });
+        Ok(())
+    }
+
+    pub fn set_pinned_port(&mut self, index: usize, text: &str) -> Result<(), String> {
+        let port = read_port(text.trim())?;
+        let Some(pinned) = self.ports.get(index) else { return Ok(()) };
+        if pinned.listen.port() == port {
+            return Ok(());
+        }
+        if self.uses_port(port) {
+            return Err(format!("Port {port} is already used here."));
+        }
+        self.ports[index].listen.set_port(port);
+        Ok(())
+    }
+
     /// Adds a forward on a port of this PC that resembles the original one.
     pub fn add_forward(&mut self, to: &str, network: String) -> Result<(), String> {
-        let listen = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
+        let listen = SocketAddr::new(self.bind_ip(), 0);
         let mut forward = Forward { listen, to: String::new(), network: Some(network) };
         forward.set_target(to)?;
         let (_, port) = forward.target().ok_or("Enter a server and a port.")?;
@@ -332,7 +384,9 @@ impl ProxyConfig {
     }
 
     fn uses_port(&self, port: u16) -> bool {
-        self.listen.port() == port || self.forwards.iter().any(|f| f.listen.port() == port)
+        self.listen.port() == port
+            || self.ports.iter().any(|p| p.listen.port() == port)
+            || self.forwards.iter().any(|f| f.listen.port() == port)
     }
 
     pub fn allows(&self, client: IpAddr) -> bool {
@@ -369,9 +423,10 @@ impl ProxyConfig {
             if let Ok(range) = pattern.parse::<Cidr>() {
                 if let IpAddr::V4(start) = range.address {
                     let mask = u32::MAX.checked_shl(32 - u32::from(range.prefix)).unwrap_or(0);
+                    let network = Ipv4Addr::from_bits(start.to_bits() & mask);
                     let _ = writeln!(
                         script,
-                        "  if (/^[0-9.]+$/.test(host) && isInNet(host, \"{start}\", \"{}\")) return proxy;",
+                        "  if (/^[0-9.]+$/.test(host) && isInNet(host, \"{network}\", \"{}\")) return proxy;",
                         Ipv4Addr::from_bits(mask)
                     );
                 }
@@ -396,6 +451,182 @@ impl ProxyConfig {
         });
         script
     }
+
+    /// A lightweight offline-ready setup page served at `/` on the proxy port so phones
+    /// and other computers can copy proxy addresses and follow quick OS setup steps.
+    pub fn setup_page(&self, address: SocketAddr) -> String {
+        let host = address.ip();
+        let pac_url = format!("http://{address}/proxy.pac");
+        let proxy_addr = address.to_string();
+
+        let mut pinned_html = String::new();
+        for pinned in &self.ports {
+            let addr = format!("{host}:{}", pinned.listen.port());
+            let net = escape_html(&pinned.network);
+            let _ = write!(
+                pinned_html,
+                "<div class=\"row\"><div><div class=\"lbl\">{net}</div>\
+                 <div class=\"sub\">Dedicated HTTP / SOCKS5 port</div></div>\
+                 <button class=\"copy\" data-copy=\"{addr}\"><code>{addr}</code><span>Copy</span></button></div>"
+            );
+        }
+
+        let mut forwards_html = String::new();
+        for fwd in &self.forwards {
+            let addr = format!("{host}:{}", fwd.listen.port());
+            let to = escape_html(&fwd.to);
+            let via = fwd
+                .network
+                .as_deref()
+                .map(|n| format!(" via {}", escape_html(n)))
+                .unwrap_or_default();
+            let _ = write!(
+                forwards_html,
+                "<div class=\"row\"><div><div class=\"lbl\">{to}</div>\
+                 <div class=\"sub\">Direct TCP port forward{via}</div></div>\
+                 <button class=\"copy\" data-copy=\"{addr}\"><code>{addr}</code><span>Copy</span></button></div>"
+            );
+        }
+
+        let pinned_card = if pinned_html.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<h2>Dedicated network ports</h2>\
+                 <p class=\"hint\">Point API clients or individual apps at one of these ports to pin all their traffic to a single Wi-Fi network.</p>\
+                 <div class=\"card\">{pinned_html}</div>"
+            )
+        };
+        let forwards_card = if forwards_html.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<h2>Port forwards</h2>\
+                 <p class=\"hint\">Connect database or TCP tools directly to these addresses — no proxy support needed.</p>\
+                 <div class=\"card\">{forwards_html}</div>"
+            )
+        };
+
+        format!(
+            r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wi-Fi Switcheroo — Device Setup</title>
+<style>
+:root{{--bg:#fafafa;--card:#fff;--sub:#f4f4f5;--b:#111;--d:#e4e4e7;--t:#0a0a0a;--m:#52525b;--ok:#059669}}
+@media(prefers-color-scheme:dark){{:root{{--bg:#0a0a0a;--card:#121214;--sub:#1b1b1f;--b:#46464f;--d:#242429;--t:#fafafa;--m:#a1a1aa;--ok:#22c55e}}}}
+*{{box-sizing:border-box}}
+body{{margin:0;padding:24px 16px 48px;background:var(--bg);color:var(--t);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif}}
+main{{max-width:600px;margin:0 auto}}
+h1{{margin:0 0 4px;font-size:20px}}
+h2{{margin:22px 0 6px;font-size:15px}}
+.hint{{margin:0 0 10px;font-size:12px;color:var(--m)}}
+.card{{background:var(--card);border:1px solid var(--b);border-radius:6px;box-shadow:3px 3px 0 var(--b);overflow:hidden}}
+.row{{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;flex-wrap:wrap}}
+.row+.row{{border-top:1px solid var(--d)}}
+.lbl{{font-weight:600}}
+.sub{{font-size:12px;color:var(--m)}}
+button.copy{{display:inline-flex;align-items:center;gap:8px;padding:7px 10px;background:var(--sub);color:var(--t);border:1px solid var(--b);border-radius:5px;cursor:pointer;font:inherit;font-size:12px;font-weight:500}}
+button.copy span{{color:var(--m)}}
+button.copy.ok{{border-color:var(--ok);color:var(--ok)}}
+button.copy.ok span{{color:var(--ok)}}
+code{{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;word-break:break-all}}
+.tabs{{display:flex;gap:4px;padding:4px;background:var(--sub);border:1px solid var(--b);border-radius:6px;margin-bottom:10px}}
+.tab{{flex:1;padding:6px 8px;border:0;border-radius:4px;background:transparent;color:var(--m);font:inherit;font-size:12px;font-weight:600;cursor:pointer}}
+.tab.on{{background:var(--t);color:var(--bg)}}
+.panel{{display:none;padding:14px}}
+.panel.on{{display:block}}
+ol{{margin:0;padding-left:18px}}
+li+li{{margin-top:6px}}
+</style>
+</head>
+<body>
+<main>
+<h1>Wi-Fi Switcheroo</h1>
+<p class="hint">Route sites, apps and services across two Wi-Fi networks from this device.</p>
+
+<h2>Proxy addresses</h2>
+<div class="card">
+  <div class="row">
+    <div><div class="lbl">Automatic proxy (PAC)</div><div class="sub">Recommended for iOS, Android, macOS &amp; Windows browsers</div></div>
+    <button class="copy" data-copy="{pac_url}"><code>{pac_url}</code><span>Copy</span></button>
+  </div>
+  <div class="row">
+    <div><div class="lbl">HTTP / SOCKS5 proxy</div><div class="sub">For manual proxy or SOCKS5-UDP tunnel apps (voice/video calls)</div></div>
+    <button class="copy" data-copy="{proxy_addr}"><code>{proxy_addr}</code><span>Copy</span></button>
+  </div>
+</div>
+
+{pinned_card}
+{forwards_card}
+
+<h2>Quick setup by device</h2>
+<div class="tabs">
+  <button class="tab on" data-tab="ios">iOS</button>
+  <button class="tab" data-tab="android">Android</button>
+  <button class="tab" data-tab="macos">macOS</button>
+  <button class="tab" data-tab="windows">Windows</button>
+</div>
+<div class="card">
+  <div class="panel on" id="p-ios"><ol>
+    <li>Open <strong>Settings &rarr; Wi-Fi</strong> and tap the <strong>(i)</strong> icon next to this hotspot.</li>
+    <li>Scroll to <strong>Configure Proxy</strong> &rarr; select <strong>Automatic</strong>.</li>
+    <li>Paste <code>{pac_url}</code> into <strong>URL</strong> and tap <strong>Save</strong>.</li>
+    <li>For UDP voice/video calls, use a SOCKS5-capable tunnel app pointed at <code>{proxy_addr}</code>.</li>
+  </ol></div>
+  <div class="panel" id="p-android"><ol>
+    <li>Open <strong>Settings &rarr; Network &amp; internet &rarr; Internet</strong> and tap the gear icon for this hotspot.</li>
+    <li>Tap <strong>Edit (pencil) &rarr; Advanced &rarr; Proxy</strong> and choose <strong>Proxy Auto-Config</strong>.</li>
+    <li>Paste <code>{pac_url}</code> into <strong>PAC URL</strong> and tap <strong>Save</strong>.</li>
+    <li>For UDP voice/video calls or per-app routing, use a SOCKS5 tunnel app pointed at <code>{proxy_addr}</code>.</li>
+  </ol></div>
+  <div class="panel" id="p-macos"><ol>
+    <li>Open <strong>System Settings &rarr; Wi-Fi &rarr; Details&hellip; &rarr; Proxies</strong>.</li>
+    <li>Enable <strong>Auto proxy configuration</strong> and paste <code>{pac_url}</code>, then click <strong>OK</strong>.</li>
+    <li>For API clients or CLI tools, set their own proxy directly to <code>{proxy_addr}</code> or a dedicated network port above.</li>
+  </ol></div>
+  <div class="panel" id="p-windows"><ol>
+    <li>Open <strong>Settings &rarr; Network &amp; internet &rarr; Proxy</strong>.</li>
+    <li>Next to <strong>Use setup script</strong>, click <strong>Set up</strong>, turn it on, and paste <code>{pac_url}</code>.</li>
+    <li>For API clients or CLI tools, set their own proxy directly to <code>{proxy_addr}</code> or a dedicated network port above.</li>
+  </ol></div>
+</div>
+</main>
+<script>
+document.querySelectorAll('button.copy').forEach(b=>b.onclick=()=>{{
+  const v=b.dataset.copy;
+  if(navigator.clipboard)navigator.clipboard.writeText(v);
+  else{{const i=document.createElement('textarea');i.value=v;document.body.appendChild(i);i.select();document.execCommand('copy');i.remove()}}
+  b.classList.add('ok');b.querySelector('span').textContent='Copied';
+  setTimeout(()=>{{b.classList.remove('ok');b.querySelector('span').textContent='Copy'}},1600);
+}});
+document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{{
+  document.querySelectorAll('.tab,.panel').forEach(e=>e.classList.remove('on'));
+  t.classList.add('on');document.getElementById('p-'+t.dataset.tab).classList.add('on');
+}});
+</script>
+</body>
+</html>
+"#
+        )
+    }
+}
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 impl Route {
@@ -431,10 +662,15 @@ impl Config {
     /// Every network the proxy needs, so it does not take one down to bring up another.
     pub fn proxy_needs(&self) -> Vec<String> {
         let routes = self.proxy.routes.iter().map(|r| r.network.clone());
+        let ports = self.proxy.ports.iter().map(|p| p.network.clone());
         let forwards = self.proxy.forwards.iter().filter_map(|f| f.network.clone());
         let rules = self.rules.iter().map(|r| r.network.clone());
-        let mut all: Vec<String> =
-            routes.chain(forwards).chain(self.proxy.default_network.clone()).chain(rules).collect();
+        let mut all: Vec<String> = routes
+            .chain(ports)
+            .chain(forwards)
+            .chain(self.proxy.default_network.clone())
+            .chain(rules)
+            .collect();
         all.sort();
         all.dedup();
         all
@@ -487,6 +723,8 @@ pub enum Request {
     Forward { host: String, port: u16, head: Vec<u8> },
     /// A device asks for its automatic proxy settings.
     Pac,
+    /// A device opens the proxy address in a browser for quick setup instructions.
+    SetupPage,
 }
 
 /// Splits a SOCKS5 UDP packet into its destination and contents.
@@ -528,8 +766,12 @@ pub fn parse_http(head: &[u8]) -> Option<Request> {
         let (host, port) = split_host(target, None)?;
         return Some(Request::Connect { host, port });
     }
-    if method == "GET" && target.split('?').next() == Some("/proxy.pac") {
-        return Some(Request::Pac);
+    if method == "GET" {
+        match target.split('?').next() {
+            Some("/proxy.pac") => return Some(Request::Pac),
+            Some("/" | "/setup") => return Some(Request::SetupPage),
+            _ => {}
+        }
     }
     let (scheme, rest) = target.split_at_checked(7)?;
     if !scheme.eq_ignore_ascii_case("http://") {
@@ -717,14 +959,43 @@ mod tests {
             assert!(proxy.add_forward(bad, "Dev".into()).is_err(), "{bad}");
         }
 
+        proxy.add_pinned_port("Dev".into()).unwrap();
+        proxy.add_pinned_port("Office".into()).unwrap();
+        assert_eq!(proxy.ports.iter().map(|p| p.listen.port()).collect::<Vec<_>>(), [8901, 8900]);
+        assert!(proxy.set_pinned_port(0, "8899").is_err());
+        assert!(proxy.set_pinned_port(0, "8900").is_err());
+        proxy.set_pinned_port(0, "8910").unwrap();
+        assert_eq!(proxy.ports[0].listen.port(), 8910);
+
         proxy.set_shared(true);
         assert_eq!(proxy.clients_text(), "192.168.137.0/24");
         assert!(proxy.listen.ip().is_unspecified() && proxy.listen.port() == 8899);
+        assert!(proxy.forwards.iter().all(|f| f.listen.ip().is_unspecified()));
+        assert!(proxy.ports.iter().all(|p| p.listen.ip().is_unspecified()));
         assert!(proxy.set_clients("10.0.0.7, nope").is_err());
         proxy.set_clients("10.0.0.7 10.0.0.7").unwrap();
         proxy.set_shared(false);
         assert!(proxy.listen.ip().is_loopback());
+        assert!(proxy.forwards.iter().all(|f| f.listen.ip().is_loopback()));
+        assert!(proxy.ports.iter().all(|p| p.listen.ip().is_loopback()));
         assert_eq!(proxy.clients_text(), "10.0.0.7");
+    }
+
+    #[test]
+    fn renders_setup_page_and_masks_pac_ranges() {
+        let mut config = config();
+        config.proxy.routes[0].hosts.push("10.20.1.99/24".into());
+        config.proxy.add_pinned_port("Office <Dev>".into()).unwrap();
+        config.proxy.add_forward("db.example:5432", "Dev".into()).unwrap();
+        let pac = config.proxy.pac("192.168.137.1:8899".parse().unwrap(), false);
+        assert!(pac.contains("isInNet(host, \"10.20.1.0\", \"255.255.255.0\")"));
+        let page = config.proxy.setup_page("192.168.137.1:8899".parse().unwrap());
+        assert!(page.contains("http://192.168.137.1:8899/proxy.pac"));
+        assert!(page.contains("192.168.137.1:8900"));
+        assert!(page.contains("Office &lt;Dev&gt;"));
+        assert!(page.contains("192.168.137.1:15432"));
+        assert_eq!(parse_http(b"GET / HTTP/1.1\r\n\r\n"), Some(Request::SetupPage));
+        assert_eq!(parse_http(b"GET /setup?x=1 HTTP/1.1\r\n\r\n"), Some(Request::SetupPage));
     }
 
     #[test]
@@ -804,7 +1075,9 @@ mod tests {
             connect("a.example", 443)
         );
         assert_eq!(parse_http(b"CONNECT [::1]:8443 HTTP/1.1\r\n\r\n"), connect("::1", 8443));
-        for bad in ["CONNECT a.example HTTP/1.1", "CONNECT :443 HTTP/1.1", "GET / HTTP/1.1", ""] {
+        for bad in
+            ["CONNECT a.example HTTP/1.1", "CONNECT :443 HTTP/1.1", "GET /unknown HTTP/1.1", ""]
+        {
             assert_eq!(parse_http(format!("{bad}\r\n\r\n").as_bytes()), None, "{bad}");
         }
     }

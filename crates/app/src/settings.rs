@@ -134,6 +134,12 @@ pub fn run() {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Apps,
+    Proxy,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Menu {
     Apps,
     BrowserApps,
@@ -152,6 +158,7 @@ struct Settings {
     config_file: PathBuf,
     recent_file: PathBuf,
     config: Config,
+    tab: Tab,
     /// Display names, in the same order as the rules.
     names: Vec<SharedString>,
     networks: Vec<String>,
@@ -174,7 +181,7 @@ struct Settings {
     /// The open text box of the routing proxy.
     edit: Option<routes::Edit>,
     /// The button that copied something last.
-    copied: Option<&'static str>,
+    copied: Option<String>,
     starts_with_system: bool,
     menu: Option<Menu>,
     problem: Option<SharedString>,
@@ -199,6 +206,7 @@ impl Settings {
             config_file: system::config_file(),
             recent_file: system::recent_apps_file(),
             config: Config::default(),
+            tab: Tab::Apps,
             names: Vec::new(),
             networks: Vec::new(),
             connected: None,
@@ -220,7 +228,14 @@ impl Settings {
             problem: None,
         };
         settings.reload();
+        if settings.config.proxy.enabled {
+            settings.tab = Tab::Proxy;
+        }
         settings
+    }
+
+    fn is_live_network(&self, name: &str) -> bool {
+        self.live.iter().any(|live| live == name) || self.connected.as_deref() == Some(name)
     }
 
     fn reload(&mut self) {
@@ -1097,7 +1112,7 @@ impl Settings {
             .enumerate()
             .map(|(i, network)| {
                 let chosen = network.clone();
-                let connected = self.connected.as_ref() == Some(network);
+                let connected = self.is_live_network(network);
                 let in_slot = existing.iter().position(|e| e == network);
                 menu_item(("network", i), theme)
                     .child(div().flex_1().min_w_0().truncate().child(network.clone()))
@@ -1148,6 +1163,11 @@ impl Settings {
     }
 
     fn header(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let subtitle = if self.config.proxy.enabled {
+            "Routing traffic across multiple Wi-Fi adapters at once."
+        } else {
+            "Automatic Wi-Fi switching per foreground app or browser site."
+        };
         div()
             .flex_none()
             .flex()
@@ -1160,12 +1180,7 @@ impl Settings {
                     .flex_col()
                     .gap(px(2.))
                     .child(div().text_lg().font_weight(FontWeight::BOLD).child("Wi-Fi Switcheroo"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted)
-                            .child("Automatic Wi-Fi switching per foreground app."),
-                    ),
+                    .child(div().text_xs().text_color(theme.muted).child(subtitle)),
             )
             .child(button("refresh", theme).child("Refresh").on_click(cx.listener(
                 |this, _, _, cx| {
@@ -1178,51 +1193,178 @@ impl Settings {
     }
 
     fn status_bar(&self, theme: Theme) -> impl IntoElement + use<> {
-        let (pill_label, pill_bg, pill_border, pill_fg, ssid) = match &self.connected {
-            Some(name) => {
-                let names = if self.live.is_empty() { name.clone() } else { self.live.join(" + ") };
-                ("CONNECTED", theme.success_bg, theme.success, theme.success, names)
-            }
-            None => ("OFFLINE", theme.subtle, theme.divider, theme.muted, "No active Wi-Fi".into()),
+        let live_names: Vec<String> = if !self.live.is_empty() {
+            self.live.clone()
+        } else {
+            self.connected.iter().cloned().collect()
         };
-        let saved = format!(
-            "{} saved profile{}",
-            self.networks.len(),
-            if self.networks.len() == 1 { "" } else { "s" }
-        );
+        let online = !live_names.is_empty();
+        let proxy = &self.config.proxy;
+        let saved = format!("{} saved", self.networks.len(),);
         card(theme).child(
             row(theme, true)
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(6.))
-                        .px(px(8.))
-                        .py(px(3.))
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(pill_border)
-                        .bg(pill_bg)
-                        .child(div().size(px(7.)).rounded_full().bg(pill_fg))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(pill_fg)
-                                .child(pill_label),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(ssid),
-                )
+                .flex_wrap()
+                .gap_2()
+                .when(!online, |r| {
+                    r.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(theme.divider)
+                            .bg(theme.subtle)
+                            .child(div().size(px(7.)).rounded_full().bg(theme.muted))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted)
+                                    .child("OFFLINE"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted)
+                            .child("No active Wi-Fi"),
+                    )
+                })
+                .when(online, |r| {
+                    r.child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.))
+                            .children(live_names.into_iter().map(|name| {
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(theme.success)
+                                    .bg(theme.success_bg)
+                                    .child(div().size(px(7.)).rounded_full().bg(theme.success))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.success)
+                                            .child(name),
+                                    )
+                            })),
+                    )
+                })
+                .when(proxy.enabled, |r| {
+                    r.child(badge(
+                        format!("PROXY :{}", proxy.listen.port()),
+                        theme.subtle,
+                        theme.border,
+                        theme.text,
+                    ))
+                })
+                .when(proxy.enabled && proxy.is_shared(), |r| {
+                    r.child(badge("HOTSPOT", theme.success_bg, theme.success, theme.success))
+                })
                 .child(badge(saved, theme.subtle, theme.divider, theme.muted)),
         )
+    }
+
+    fn mode_tabs(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let apps_selected = self.tab == Tab::Apps;
+        let proxy_selected = self.tab == Tab::Proxy;
+        let proxy_on = self.config.proxy.enabled;
+        let rules_count = self.config.rules.len();
+        let tab_item = |id: &'static str, selected: bool| {
+            let base = div()
+                .id(id)
+                .role(Role::Button)
+                .aria_selected(selected)
+                .tab_index(0)
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .h(px(32.))
+                .px_3()
+                .rounded(px(4.))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .focus_visible(move |style| style.border_1().border_color(theme.text));
+            if selected {
+                base.bg(theme.accent).text_color(theme.on_accent)
+            } else {
+                base.text_color(theme.muted)
+                    .hover(move |style| style.bg(theme.hover).text_color(theme.text))
+            }
+        };
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .p(px(4.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.subtle)
+            .child(
+                tab_item("tab-apps", apps_selected)
+                    .child("App & Website Rules")
+                    .when(rules_count > 0, |t| {
+                        t.child(
+                            div()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .bg(if apps_selected { theme.accent_hover } else { theme.card })
+                                .text_color(if apps_selected {
+                                    theme.on_accent
+                                } else {
+                                    theme.muted
+                                })
+                                .child(rules_count.to_string()),
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.commit_edit(cx);
+                        this.menu = None;
+                        this.tab = Tab::Apps;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                tab_item("tab-proxy", proxy_selected)
+                    .when(proxy_on, |t| {
+                        t.child(div().size(px(7.)).flex_none().rounded_full().bg(theme.success))
+                    })
+                    .child("Dual-Wi-Fi Proxy")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.commit_url_edit(cx);
+                        this.menu = None;
+                        this.tab = Tab::Proxy;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })),
+            )
     }
 
     fn rule_row(
@@ -1255,7 +1397,7 @@ impl Settings {
             .iter()
             .enumerate()
             .map(|(slot, net)| {
-                let is_live = self.connected.as_deref() == Some(net.as_str());
+                let is_live = self.is_live_network(net);
                 let slot_missing =
                     !self.networks.is_empty() && !self.networks.iter().any(|n| n == net);
                 let menu = (self.menu == Some(Menu::Network { rule: index, slot }))
@@ -1931,6 +2073,7 @@ impl Render for Settings {
                         .gap_5()
                         .child(self.header(theme, cx))
                         .child(self.status_bar(theme))
+                        .child(self.mode_tabs(theme, cx))
                         .children(self.problem.clone().map(|problem| {
                             div()
                                 .flex_none()
@@ -1962,9 +2105,33 @@ impl Render for Settings {
                                         }),
                                 )
                         }))
-                        .child(self.rules(theme, window, cx))
-                        .child(self.routing(theme, cx))
-                        .child(self.general(theme, window, cx)),
+                        .when(self.tab == Tab::Apps && self.config.proxy.enabled, |page| {
+                            page.child(
+                                card(theme).child(
+                                    row(theme, true)
+                                        .bg(theme.subtle)
+                                        .child(setting(
+                                            "Dual-Wi-Fi proxy is active",
+                                            "Whole-PC switching is paused. Rules below apply to local apps using the proxy.",
+                                            theme,
+                                        ))
+                                        .child(
+                                            button("jump-proxy", theme)
+                                                .flex_none()
+                                                .child("Proxy settings")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.tab = Tab::Proxy;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                            )
+                        })
+                        .when(self.tab == Tab::Apps, |page| {
+                            page.child(self.rules(theme, window, cx))
+                                .child(self.general(theme, window, cx))
+                        })
+                        .when(self.tab == Tab::Proxy, |page| page.child(self.routing(theme, cx))),
                 ),
             )
             // Catches the click that closes an open menu.

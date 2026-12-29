@@ -38,12 +38,13 @@ Launch **Wi-Fi Switcheroo** from the Start Menu (or run `wifi-switcheroo.exe`). 
 
 ### Routing Proxy (Two Wi-Fi Adapters at Once)
 
-With a second Wi-Fi adapter (a USB one is fine), both networks can stay connected and each connection can use the right one. Turn on **Routing proxy** in Settings. Everything can be added, changed and removed there:
+With a second Wi-Fi adapter (a USB one is fine), both networks can stay connected and each connection can use the right one. Open the **Dual-Wi-Fi Proxy** tab in Settings and turn on **Routing proxy**. Everything can be added, changed and removed there:
 
 - **Routes:** click **+ Add route** and type or paste sites, web addresses, IP addresses, ranges or ports, separated by commas. Then pick a network. **+ WhatsApp** and **+ Databases** add ready-made routes. Click a route to edit it, or the × of one item to remove only that.
-- **Port forwards:** click **+ Add port** and enter a server such as `db.dev.example.com:5432`.
-- **Other devices:** allows the devices on the mobile hotspot of this PC.
-- **App rules** from the list above also apply to programs on this PC that use the proxy.
+- **Dedicated network ports:** click **+ Pin network** to open an extra HTTP/SOCKS5 port pinned to one Wi-Fi network — ideal for API clients (like Bruno or Postman), CLI tools, or individual apps on other devices that need every request to use one network without maintaining a domain list.
+- **Port forwards:** click **+ Add port** and enter a server such as `db.dev.example.com:5432` (automatically shared with hotspot devices when **Share with other devices** is on).
+- **Share with other devices:** allows phones and laptops (iOS, Android, macOS, Windows) on this PC's Mobile hotspot to use the proxy, pinned ports, and forwards, and serves a built-in **Device setup page** at `http://192.168.137.1:8899`.
+- **App rules** from the **App & Website Rules** tab also apply to programs on this PC that use the proxy.
 
 The same settings in `%APPDATA%\wifi-switcheroo\config.toml`:
 
@@ -71,7 +72,15 @@ Then set `127.0.0.1:8899` as the HTTP or SOCKS5 proxy of the app or of Windows, 
 - **IPv4 only.** SOCKS5 clients can also send UDP. HTTP proxies and `proxy.pac` only carry TCP.
 - **Trying it out:** `cargo run -p wifi-switcheroo -- --proxy [settings file]` runs only the proxy and prints where each connection goes.
 
-**Databases.** Most database tools cannot use a proxy. Give the database a port on this PC instead, and connect the tool to `127.0.0.1:15432`:
+**Dedicated network ports.** Give a specific Wi-Fi network its own HTTP/SOCKS5 port so API clients or CLI tools on other laptops can point their built-in proxy setting at it:
+
+```toml
+[[proxy.port]]
+listen = "0.0.0.0:8900"
+network = "Office-Dev"
+```
+
+**Databases.** Most database tools cannot use a proxy. Give the database a port on this PC instead, and connect the tool to `127.0.0.1:15432` (or `192.168.137.1:15432` from another device when shared):
 
 ```toml
 [[proxy.forward]]
@@ -89,7 +98,7 @@ listen = "0.0.0.0:8899"
 clients = ["192.168.137.0/24"]    # everyone else is refused
 ```
 
-On the other device, open the settings of the hotspot network and set the automatic proxy URL to `http://192.168.137.1:8899/proxy.pac`. Destinations with a route then use the proxy, and everything else uses the hotspot as usual.
+On the other device, either open `http://192.168.137.1:8899` in a browser for the built-in setup page with 1-tap copy and iOS/Android/macOS/Windows steps, or set the automatic proxy URL of the hotspot Wi-Fi directly to `http://192.168.137.1:8899/proxy.pac`. Destinations with a route then use the proxy, and everything else uses the hotspot as usual.
 
 - The proxy cannot see which app runs on another device, so only routes apply to them.
 - Some apps ignore the proxy of the device. Their traffic, including WhatsApp calls, follows the normal Windows route of this PC. To send UDP through a route, the device needs an app that tunnels everything to a SOCKS5 proxy.

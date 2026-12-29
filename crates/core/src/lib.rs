@@ -10,5 +10,5 @@ pub use config::{
     without_versions,
 };
 pub use engine::{Engine, Event, Network, Reason};
-pub use proxy::{Forward, ProxyConfig, Route};
+pub use proxy::{Forward, PinnedPort, ProxyConfig, Route};
 pub use recents::{RecentApp, RecentApps};
