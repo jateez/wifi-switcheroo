@@ -76,6 +76,11 @@ pub fn adapters() -> io::Result<Vec<Adapter>> {
     Ok(found)
 }
 
+/// True when Windows Mobile Hotspot is currently active (`192.168.137.1` is up).
+pub fn hotspot_active() -> bool {
+    adapters().is_ok_and(|all| all.iter().any(|a| a.address == Ipv4Addr::new(192, 168, 137, 1)))
+}
+
 /// Looks up a name with the DNS servers of `adapter`, or the usual way without one.
 pub fn resolve(host: &str, adapter: Option<&Adapter>) -> io::Result<Vec<Ipv4Addr>> {
     if let Ok(address) = host.parse() {

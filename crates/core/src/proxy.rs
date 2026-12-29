@@ -878,7 +878,7 @@ pub fn parse_http(head: &[u8]) -> Option<Request> {
     }
     if method == "GET" {
         match target.split('?').next() {
-            Some("/proxy.pac") => return Some(Request::Pac),
+            Some("/proxy.pac" | "/wpad.dat") => return Some(Request::Pac),
             Some("/" | "/setup") => return Some(Request::SetupPage),
             _ => {}
         }
@@ -1199,6 +1199,7 @@ mod tests {
         let all = config.proxy.pac("192.168.137.1:8899".parse().unwrap(), true);
         assert!(all.ends_with("return proxy;\n}\n"));
         assert_eq!(parse_http(b"GET /proxy.pac HTTP/1.1\r\n\r\n"), Some(Request::Pac));
+        assert_eq!(parse_http(b"GET /wpad.dat HTTP/1.1\r\n\r\n"), Some(Request::Pac));
     }
 
     #[test]
