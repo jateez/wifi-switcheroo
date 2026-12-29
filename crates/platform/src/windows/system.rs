@@ -5,23 +5,34 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs, io};
 
-use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, LPARAM, WPARAM};
+use windows::Win32::Networking::WinInet::{
+    INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW,
+};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoUninitialize, IPersistFile,
 };
 use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW,
-    RegSetKeyValueW,
+    HKEY_CURRENT_USER, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegDeleteKeyValueW,
+    RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
 };
 use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteW, ShellLink};
-use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWNORMAL, SendMessageTimeoutW, WM_SETTINGCHANGE,
+};
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
 use super::from_wide;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FIREWALL_RULE_NAME: &str = "Wi-Fi Switcheroo";
+const INTERNET_SETTINGS_KEY: PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+const ENVIRONMENT_KEY: PCWSTR = w!("Environment");
+const APP_STATE_KEY: PCWSTR = w!("Software\\WifiSwitcheroo");
+const MANAGED_PROXY_VALUE: PCWSTR = w!("ManagedHotspotProxy");
+const MANAGED_CLI_ENV_VALUE: PCWSTR = w!("ManagedHotspotCliEnv");
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("WifiSwitcheroo");
@@ -329,6 +340,148 @@ fn parse_firewall_rule(output: &str, exe_path: &str) -> FirewallState {
         FirewallState::Allowed
     } else {
         FirewallState::Missing
+    }
+}
+
+/// Applies Windows per-user system proxy settings (and optional CLI env vars) while
+/// connected to a paired hotspot SSID.
+pub fn apply_hotspot_proxy(proxy: &str, use_pac: bool, cli_env: bool) -> io::Result<()> {
+    let host = proxy.split(':').next().unwrap_or("192.168.137.1");
+    if use_pac {
+        set_reg_dword(INTERNET_SETTINGS_KEY, w!("ProxyEnable"), 0)?;
+        set_reg_sz(
+            INTERNET_SETTINGS_KEY,
+            w!("AutoConfigURL"),
+            &format!("http://{proxy}/proxy.pac"),
+        )?;
+    } else {
+        delete_reg_value(INTERNET_SETTINGS_KEY, w!("AutoConfigURL"))?;
+        set_reg_sz(INTERNET_SETTINGS_KEY, w!("ProxyServer"), proxy)?;
+        set_reg_sz(
+            INTERNET_SETTINGS_KEY,
+            w!("ProxyOverride"),
+            &format!("localhost;127.0.0.1;{host};<local>"),
+        )?;
+        set_reg_dword(INTERNET_SETTINGS_KEY, w!("ProxyEnable"), 1)?;
+    }
+    notify_internet_settings_changed();
+
+    if cli_env {
+        let url = format!("http://{proxy}");
+        let no_proxy = format!("localhost,127.0.0.1,::1,{host}");
+        set_reg_sz(ENVIRONMENT_KEY, w!("HTTP_PROXY"), &url)?;
+        set_reg_sz(ENVIRONMENT_KEY, w!("HTTPS_PROXY"), &url)?;
+        set_reg_sz(ENVIRONMENT_KEY, w!("NO_PROXY"), &no_proxy)?;
+        notify_environment_changed();
+    }
+    let _ = set_reg_dword(APP_STATE_KEY, MANAGED_PROXY_VALUE, 1);
+    let _ = set_reg_dword(APP_STATE_KEY, MANAGED_CLI_ENV_VALUE, u32::from(cli_env));
+    Ok(())
+}
+
+/// Returns `Some(had_cli_env)` if a previous session left a Switcheroo-managed
+/// hotspot proxy behind (e.g. after a sudden reboot or crash) so startup can
+/// safely self-heal back to Direct without touching user-configured proxies.
+pub fn stale_hotspot_proxy() -> Option<bool> {
+    if read_reg_dword(APP_STATE_KEY, MANAGED_PROXY_VALUE) != Some(1) {
+        return None;
+    }
+    Some(read_reg_dword(APP_STATE_KEY, MANAGED_CLI_ENV_VALUE) == Some(1))
+}
+
+/// Restores Windows per-user proxy to Direct (and optionally clears managed CLI env vars).
+pub fn clear_hotspot_proxy(clear_cli_env: bool) -> io::Result<()> {
+    set_reg_dword(INTERNET_SETTINGS_KEY, w!("ProxyEnable"), 0)?;
+    delete_reg_value(INTERNET_SETTINGS_KEY, w!("AutoConfigURL"))?;
+    notify_internet_settings_changed();
+
+    if clear_cli_env {
+        delete_reg_value(ENVIRONMENT_KEY, w!("HTTP_PROXY"))?;
+        delete_reg_value(ENVIRONMENT_KEY, w!("HTTPS_PROXY"))?;
+        delete_reg_value(ENVIRONMENT_KEY, w!("NO_PROXY"))?;
+        notify_environment_changed();
+    }
+    let _ = set_reg_dword(APP_STATE_KEY, MANAGED_PROXY_VALUE, 0);
+    let _ = set_reg_dword(APP_STATE_KEY, MANAGED_CLI_ENV_VALUE, 0);
+    Ok(())
+}
+
+fn read_reg_dword(key: PCWSTR, name: PCWSTR) -> Option<u32> {
+    let mut value = 0u32;
+    let mut bytes = size_of_val(&value) as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            name,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut bytes),
+        )
+    }
+    .is_ok();
+    ok.then_some(value)
+}
+
+fn set_reg_sz(key: PCWSTR, name: PCWSTR, value: &str) -> io::Result<()> {
+    let wide: Vec<u16> = value.encode_utf16().chain([0]).collect();
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key,
+            name,
+            REG_SZ.0,
+            Some(wide.as_ptr().cast()),
+            size_of_val(&wide[..]) as u32,
+        )
+    }
+    .ok()
+    .map_err(io::Error::other)
+}
+
+fn set_reg_dword(key: PCWSTR, name: PCWSTR, value: u32) -> io::Result<()> {
+    let bytes = value.to_ne_bytes();
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key,
+            name,
+            REG_DWORD.0,
+            Some(bytes.as_ptr().cast()),
+            bytes.len() as u32,
+        )
+    }
+    .ok()
+    .map_err(io::Error::other)
+}
+
+fn delete_reg_value(key: PCWSTR, name: PCWSTR) -> io::Result<()> {
+    match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key, name) } {
+        ERROR_FILE_NOT_FOUND => Ok(()),
+        other => other.ok().map_err(io::Error::other),
+    }
+}
+
+fn notify_internet_settings_changed() {
+    unsafe {
+        let _ = InternetSetOptionW(None, INTERNET_OPTION_SETTINGS_CHANGED, None, 0);
+        let _ = InternetSetOptionW(None, INTERNET_OPTION_REFRESH, None, 0);
+    }
+}
+
+fn notify_environment_changed() {
+    let section = w!("Environment");
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(section.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            500,
+            None,
+        );
     }
 }
 
