@@ -21,6 +21,7 @@ pub(super) enum Field {
 /// Something that has a Wi-Fi network to choose.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Choice {
+    Adapter(usize),
     Route(usize),
     Pinned(usize),
     Forward(usize),
@@ -272,6 +273,12 @@ impl Settings {
     }
 
     fn choose_network(&mut self, choice: Choice, name: Option<String>, cx: &mut Context<Self>) {
+        if let Choice::Adapter(i) = choice {
+            if let Some(name) = name {
+                self.connect_adapter(i, name, cx);
+            }
+            return;
+        }
         self.change_proxy(cx, |proxy| match (choice, name) {
             (Choice::Route(i), Some(name)) => {
                 if let Some(route) = proxy.routes.get_mut(i) {
@@ -283,7 +290,7 @@ impl Settings {
                     pinned.network = name;
                 }
             }
-            (Choice::Route(_) | Choice::Pinned(_), None) => {}
+            (Choice::Adapter(_), _) | (Choice::Route(_) | Choice::Pinned(_), None) => {}
             (Choice::Forward(i), name) => {
                 if let Some(forward) = proxy.forwards.get_mut(i) {
                     forward.network = name;
@@ -372,6 +379,7 @@ impl Settings {
         cx: &mut Context<Self>,
     ) -> Div {
         let id = match choice {
+            Choice::Adapter(i) => ("adapter-network", i),
             Choice::Route(i) => ("route-network", i),
             Choice::Pinned(i) => ("pinned-network", i),
             Choice::Forward(i) => ("forward-network", i),
@@ -383,10 +391,11 @@ impl Settings {
         };
         let is_missing = current.is_some_and(|name| !self.networks.iter().any(|n| n == name));
         let menu = (self.menu == Some(Menu::ProxyNetwork(choice))).then(|| {
-            let choices = (!matches!(choice, Choice::Route(_) | Choice::Pinned(_)))
-                .then_some(None)
-                .into_iter()
-                .chain(self.networks.iter().cloned().map(Some));
+            let choices =
+                (!matches!(choice, Choice::Adapter(_) | Choice::Route(_) | Choice::Pinned(_)))
+                    .then_some(None)
+                    .into_iter()
+                    .chain(self.networks.iter().cloned().map(Some));
             let mut choices: Vec<_> = choices.collect();
             // Connected networks are the likely choice, and there can be dozens of saved ones.
             choices.sort_by_key(|name| name.as_deref().is_some_and(|name| !is_live(name)));
@@ -447,7 +456,91 @@ impl Settings {
     }
 
     fn no_network(&self, choice: Choice) -> &'static str {
-        if matches!(choice, Choice::Forward(_)) { "Follow the routes" } else { WINDOWS_CHOOSES }
+        match choice {
+            Choice::Adapter(_) => "Connect to Wi-Fi...",
+            Choice::Forward(_) => "Follow the routes",
+            Choice::Route(_) | Choice::Pinned(_) | Choice::Default => WINDOWS_CHOOSES,
+        }
+    }
+
+    fn adapters_card(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
+        let total = self.adapter_list.len();
+        let connected = self.adapter_list.iter().filter(|a| a.network.is_some()).count();
+        let count_label = format!(
+            "{total} adapter{} \u{00B7} {connected} live",
+            if total == 1 { "" } else { "s" }
+        );
+        let rows: Vec<_> = self
+            .adapter_list
+            .iter()
+            .enumerate()
+            .map(|(i, adapter)| {
+                let detail = match (&adapter.address, adapter.description.is_empty()) {
+                    (Some(ip), false) => format!("{} \u{00B7} {ip}", adapter.description),
+                    (Some(ip), true) => ip.clone(),
+                    (None, false) => adapter.description.clone(),
+                    (None, true) => "Disconnected".to_owned(),
+                };
+                row(theme, false)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().size(px(7.)).flex_none().rounded_full().bg(
+                                        if adapter.network.is_some() {
+                                            theme.success
+                                        } else {
+                                            theme.divider
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(adapter.label.clone()),
+                                    ),
+                            )
+                            .child(
+                                div().truncate().text_xs().text_color(theme.muted).child(detail),
+                            ),
+                    )
+                    .child(self.network_choice(
+                        Choice::Adapter(i),
+                        adapter.network.as_deref(),
+                        theme,
+                        cx,
+                    ))
+            })
+            .collect();
+        card(theme)
+            .child(
+                row(theme, true)
+                    .child(setting(
+                        "Wi-Fi adapters",
+                        "Plug in as many USB Wi-Fi adapters as you need and assign each one a different saved network.",
+                        theme,
+                    ))
+                    .child(badge(count_label, theme.subtle, theme.border, theme.text)),
+            )
+            .children(rows)
+            .when(total == 0, |card| {
+                card.child(
+                    div()
+                        .px_4()
+                        .pb_3()
+                        .text_xs()
+                        .text_color(theme.muted)
+                        .child("No Wi-Fi adapters detected yet. Plug in a Wi-Fi adapter and click Refresh."),
+                )
+            })
     }
 
     fn remove_button(
@@ -1031,8 +1124,8 @@ impl Settings {
                 .justify_between()
                 .gap_3()
                 .child(heading(
-                    "Two Wi-Fi networks at once",
-                    "Keep two Wi-Fi adapters connected and route each site, app, or port cleanly.",
+                    "Multiple Wi-Fi networks at once",
+                    "Keep any number of Wi-Fi adapters connected simultaneously and route each site, app, or port cleanly.",
                     theme,
                 ))
                 .child(
@@ -1152,7 +1245,7 @@ impl Settings {
         }
         let warning = (self.adapters < 2).then(|| {
             div().px_4().pb_3().text_xs().text_color(theme.warning).child(
-                "Only one Wi-Fi adapter found. Plug in a second USB Wi-Fi adapter to use two networks at once.",
+                "Only one Wi-Fi adapter found. Plug in additional USB Wi-Fi adapters to use multiple networks at once.",
             )
         });
         let quickstart = (proxy.routes.is_empty()
@@ -1173,7 +1266,7 @@ impl Settings {
                             .child("QUICK START EXAMPLE"),
                     )
                     .child(caption_text(
-                        "1. Connect each Wi-Fi adapter to a different network (for example, Office + Dev).",
+                        "1. Connect each Wi-Fi adapter below to a different network (e.g. Office + Dev + Guest — no limit).",
                         theme,
                     ))
                     .child(caption_text(
@@ -1433,6 +1526,7 @@ impl Settings {
         section
             .children(toml_banner)
             .child(card(theme).child(switch_row).children(health_line).children(warning))
+            .child(self.adapters_card(theme, cx))
             .children(quickstart)
             .child(routes)
             .child(pinned_ports)

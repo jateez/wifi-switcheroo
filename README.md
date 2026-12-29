@@ -36,9 +36,11 @@ Launch **Wi-Fi Switcheroo** from the Start Menu (or run `wifi-switcheroo.exe`). 
 - **Check periodically:** when enabled, Wi-Fi Switcheroo re-verifies the network if it changes while you stay in a paired app. Pick a preset (`15 s`, `30 s`, `1 min`, `5 min`) or click the custom seconds box next to them to type any interval from `5` to `86400` seconds. When turned off, it switches once when the app comes to the front and leaves the network alone afterward.
 - **Appearance:** choose **System**, **Light**, or **Dark** theme right in General settings.
 
-### Routing Proxy (Two Wi-Fi Adapters at Once)
+### Routing Proxy (Multiple Wi-Fi Adapters at Once)
 
-With a second Wi-Fi adapter (a USB one is fine), both networks can stay connected and each connection can use the right one. Open the **Dual-Wi-Fi Proxy** tab in Settings and turn on **Routing proxy**. Everything can be added, changed and removed there:
+With two or more Wi-Fi adapters (built-in plus any number of USB Wi-Fi dongles — no adapter limit), every network can stay connected simultaneously and each connection uses the right adapter. Open the **Multi-Wi-Fi Proxy** tab in Settings and turn on **Routing proxy**. Everything can be added, changed and removed there:
+
+- **Wi-Fi adapters:** lists every detected Wi-Fi adapter dynamically (`Wi-Fi`, `Wi-Fi 2`, `Wi-Fi 3`, …) with its IPv4 address and a 1-click saved-network selector so you can assign each adapter to a different network directly inside the app.
 
 - **Routes & live tester:** click **+ Add route** and type or paste sites, web addresses, IP addresses, ranges or ports, separated by commas. Then pick a network. **+ WhatsApp** and **+ Databases** add ready-made routes, and **Test a destination** shows immediately which Wi-Fi network any URL, IP, or `host:port` will use.
 - **Dedicated network ports:** click **+ Pin network** to open an extra HTTP/SOCKS5 port pinned to one Wi-Fi network — ideal for API clients (like Bruno or Postman), CLI tools, or individual apps on other devices that need every request to use one network without maintaining a domain list.

@@ -20,6 +20,7 @@ use switcheroo_core::{
 };
 use switcheroo_platform::apps::{AppEntry, DiscoveredApps};
 use switcheroo_platform::icons::AppIcon;
+use switcheroo_platform::net;
 use switcheroo_platform::wifi::Wifi;
 use switcheroo_platform::{WifiError, apps, icons, shell, system};
 
@@ -157,6 +158,15 @@ pub(super) enum ProxyHealth {
     Stopped,
 }
 
+#[derive(Clone)]
+pub(super) struct AdapterRow {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub network: Option<String>,
+    pub address: Option<String>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Menu {
     Apps,
@@ -183,9 +193,10 @@ struct Settings {
     names: Vec<SharedString>,
     networks: Vec<String>,
     connected: Option<String>,
-    /// The networks of all adapters. With two adapters there can be two.
+    /// The networks of all adapters. Scales dynamically with any number of Wi-Fi adapters.
     live: Vec<String>,
     adapters: usize,
+    adapter_list: Vec<AdapterRow>,
     discovered: DiscoveredApps,
     apps_loaded: bool,
     icons: HashMap<String, Option<Arc<RenderImage>>>,
@@ -241,6 +252,7 @@ impl Settings {
             connected: None,
             live: Vec::new(),
             adapters: 0,
+            adapter_list: Vec::new(),
             discovered: DiscoveredApps::default(),
             apps_loaded: false,
             icons: HashMap::new(),
@@ -433,11 +445,63 @@ impl Settings {
         self.networks = wifi.profiles()?;
         self.networks.sort_by_key(|name| name.to_lowercase());
         self.connected = wifi.current()?.map(|connection| connection.profile);
-        let links = wifi.links()?;
-        self.adapters = links.len();
-        self.live = links.into_iter().filter_map(|(_, link)| Some(link?.profile)).collect();
+        let infos = wifi.adapter_info()?;
+        let ip_adapters = net::adapters().unwrap_or_default();
+        self.adapters = infos.len();
+        self.adapter_list = infos
+            .iter()
+            .enumerate()
+            .map(|(i, info)| {
+                let matched = ip_adapters.iter().find(|a| a.id == info.id);
+                let label = matched
+                    .map(|a| a.name.clone())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| format!("Wi-Fi {}", i + 1));
+                let address =
+                    matched.filter(|a| !a.address.is_link_local()).map(|a| a.address.to_string());
+                AdapterRow {
+                    id: info.id.clone(),
+                    label,
+                    description: info.description.clone(),
+                    network: info.connection.as_ref().map(|c| c.profile.clone()),
+                    address,
+                }
+            })
+            .collect();
+        self.live = infos.into_iter().filter_map(|info| Some(info.connection?.profile)).collect();
         self.live.dedup();
         Ok(())
+    }
+
+    pub(super) fn connect_adapter(
+        &mut self,
+        index: usize,
+        profile: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(adapter) = self.adapter_list.get(index) else { return };
+        let id = adapter.id.clone();
+        self.menu = None;
+        self.problem = None;
+        let job = cx.background_spawn(async move {
+            let wifi = Wifi::open()?;
+            wifi.connect_on(&id, &profile)?;
+            std::thread::sleep(Duration::from_millis(1200));
+            Ok::<(), WifiError>(())
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = job.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = outcome {
+                    this.problem = Some(format!("Could not connect adapter: {error}.").into());
+                } else {
+                    let _ = this.load_networks();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn update_names(&mut self) {
@@ -1450,7 +1514,22 @@ impl Settings {
                     .when(proxy_on, |t| {
                         t.child(div().size(px(7.)).flex_none().rounded_full().bg(theme.success))
                     })
-                    .child("Dual-Wi-Fi Proxy")
+                    .child("Multi-Wi-Fi Proxy")
+                    .when(self.adapters > 1, |t| {
+                        t.child(
+                            div()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .bg(if proxy_selected { theme.accent_hover } else { theme.card })
+                                .text_color(if proxy_selected {
+                                    theme.on_accent
+                                } else {
+                                    theme.muted
+                                })
+                                .child(format!("{}x", self.adapters)),
+                        )
+                    })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.commit_url_edit(cx);
                         this.menu = None;
@@ -2205,7 +2284,7 @@ impl Render for Settings {
                                     row(theme, true)
                                         .bg(theme.subtle)
                                         .child(setting(
-                                            "Dual-Wi-Fi proxy is active",
+                                            "Multi-Wi-Fi proxy is active",
                                             "Whole-PC switching is paused. Rules below apply to local apps using the proxy.",
                                             theme,
                                         ))

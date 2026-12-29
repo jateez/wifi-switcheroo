@@ -25,6 +25,16 @@ fn check(code: u32) -> Result<(), WifiError> {
     }
 }
 
+/// One detected Wi-Fi adapter and its current connection, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterInfo {
+    /// Uppercase GUID without braces, matching `net::Adapter::id`.
+    pub id: String,
+    /// Hardware description from Windows, such as `Realtek RTL8188EU...`.
+    pub description: String,
+    pub connection: Option<Connection>,
+}
+
 /// Memory handed out by the WLAN API, freed on drop.
 struct WlanMemory<T>(*mut T);
 
@@ -84,6 +94,20 @@ impl Wifi {
         self.adapters()?
             .iter()
             .map(|a| Ok((format!("{:?}", a.InterfaceGuid), self.connection(&a.InterfaceGuid)?)))
+            .collect()
+    }
+
+    /// Every detected Wi-Fi adapter with its description and current connection.
+    pub fn adapter_info(&self) -> Result<Vec<AdapterInfo>, WifiError> {
+        self.adapters()?
+            .iter()
+            .map(|a| {
+                Ok(AdapterInfo {
+                    id: format!("{:?}", a.InterfaceGuid),
+                    description: from_wide(&a.strInterfaceDescription),
+                    connection: self.connection(&a.InterfaceGuid)?,
+                })
+            })
             .collect()
     }
 
