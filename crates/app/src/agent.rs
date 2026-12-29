@@ -10,6 +10,8 @@ use switcheroo_platform::shell::{self, Handler, Input, MenuItem, Shell};
 use switcheroo_platform::wifi::Wifi;
 use switcheroo_platform::{WifiError, system};
 
+use crate::proxy::Proxy;
+
 const NAME: &str = "Wi-Fi Switcheroo";
 
 const CMD_PAUSE: u16 = 1;
@@ -84,6 +86,7 @@ struct Agent {
     last_recorded: Option<PathBuf>,
     /// Set when the last notification was about location access.
     needs_location: bool,
+    proxy: Option<Proxy>,
 }
 
 impl Agent {
@@ -99,6 +102,7 @@ impl Agent {
             own_exe: std::env::current_exe().ok(),
             last_recorded: None,
             needs_location: false,
+            proxy: None,
         };
         agent.reload(shell);
         // Starts listening for Wi-Fi events. If it fails now, it is tried again when needed.
@@ -122,13 +126,35 @@ impl Agent {
 
     fn reload(&mut self, shell: Shell) {
         match Config::load(&self.config_file) {
-            Ok(config) => {
+            Ok(mut config) => {
                 log!("{} rules", config.rules.len());
+                self.update_proxy(&config, shell);
+                if self.proxy.is_some() {
+                    // The proxy needs each network to stay on its adapter, so the
+                    // network must not follow the app in front as well.
+                    config.rules.clear();
+                }
                 self.engine.set_config(config, Instant::now());
             }
             Err(error) => {
                 log!("settings: {error}");
                 shell.notify(NAME, "The settings file could not be read, so it was not applied.");
+            }
+        }
+    }
+
+    fn update_proxy(&mut self, config: &Config, shell: Shell) {
+        if let Some(proxy) = &self.proxy
+            && proxy.listens_for(&config.proxy)
+        {
+            return proxy.set_config(config.clone());
+        }
+        // Stops the old one first, which may be using the same port.
+        self.proxy = None;
+        if config.proxy.enabled {
+            match Proxy::start(config.clone(), false) {
+                Ok(proxy) => self.proxy = Some(proxy),
+                Err(error) => shell.notify(NAME, &format!("Could not start the proxy: {error}")),
             }
         }
     }
@@ -223,8 +249,11 @@ impl Handler for Agent {
         };
         let command =
             |id, label: &str, checked| MenuItem::Command { id, label: label.to_owned(), checked };
-        vec![
-            MenuItem::Text(network),
+        let mut items = vec![MenuItem::Text(network)];
+        if let Some(proxy) = &self.proxy {
+            items.push(MenuItem::Text(format!("Proxy on {}", proxy.address())));
+        }
+        items.extend([
             MenuItem::Separator,
             command(CMD_PAUSE, "Pause switching", self.engine.is_paused()),
             command(CMD_PERIODIC, "Check periodically", self.engine.config().periodic_check),
@@ -232,7 +261,8 @@ impl Handler for Agent {
             MenuItem::Separator,
             command(CMD_SETTINGS, "Settings...", false),
             command(CMD_QUIT, "Quit", false),
-        ]
+        ]);
+        items
     }
 }
 

@@ -220,7 +220,7 @@ fn process_id(window: HWND) -> Option<u32> {
     (id != 0).then_some(id)
 }
 
-fn process_path(id: u32) -> Option<PathBuf> {
+pub(super) fn process_path(id: u32) -> Option<PathBuf> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id).ok()?;
         let mut buffer = [0u16; 1024];

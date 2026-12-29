@@ -6,6 +6,8 @@ use std::{fs, io};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ProxyConfig;
+
 pub const MIN_CHECK_SECONDS: u64 = 5;
 pub const MAX_CHECK_SECONDS: u64 = 86_400;
 
@@ -25,6 +27,8 @@ pub struct Config {
     pub periodic_check: bool,
     pub check_every_seconds: u64,
     pub appearance: Appearance,
+    /// Sends connections through different Wi-Fi adapters at the same time.
+    pub proxy: ProxyConfig,
     #[serde(rename = "rule")]
     pub rules: Vec<Rule>,
 }
@@ -132,6 +136,7 @@ impl Default for Config {
             periodic_check: true,
             check_every_seconds: 30,
             appearance: Appearance::System,
+            proxy: ProxyConfig::default(),
             rules: Vec::new(),
         }
     }

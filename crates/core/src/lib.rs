@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod engine;
+pub mod proxy;
 pub mod recents;
 
 pub use config::{
@@ -9,4 +10,5 @@ pub use config::{
     without_versions,
 };
 pub use engine::{Engine, Event, Network, Reason};
+pub use proxy::{Forward, ProxyConfig, Route};
 pub use recents::{RecentApp, RecentApps};
