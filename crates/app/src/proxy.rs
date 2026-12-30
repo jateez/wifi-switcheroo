@@ -110,11 +110,9 @@ impl DeviceRegistry {
                 Some(entry) if now.duration_since(entry.checked) < DEVICE_CACHE_TTL => {
                     (false, false, Some((entry.mac.clone(), entry.hostname.clone())))
                 }
-                Some(entry) => (
-                    true,
-                    !entry.resolving_host,
-                    Some((entry.mac.clone(), entry.hostname.clone())),
-                ),
+                Some(entry) => {
+                    (true, !entry.resolving_host, Some((entry.mac.clone(), entry.hostname.clone())))
+                }
                 None => (true, true, None),
             }
         };
