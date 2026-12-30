@@ -19,6 +19,7 @@ pub use config::{
 pub use engine::{Engine, Event, Network, Reason};
 pub use proxy::{
     ClientConfig, Forward, HotspotRule, PinnedPort, ProxyConfig, ProxyProfile, Route, RouteMatch,
+    TransparentNetworkPlan,
 };
 pub use qr::QrCode;
 pub use recents::{RecentApp, RecentApps};

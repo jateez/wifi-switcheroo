@@ -188,6 +188,19 @@ fn is_default_audit_max_mb(value: &u32) -> bool {
     *value == DEFAULT_AUDIT_MAX_MB
 }
 
+/// Extracted L3 IPv4 routes and Split-DNS domains for one secondary Wi-Fi network,
+/// derived purely from the user's configured `[[proxy.route]]` rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransparentNetworkPlan {
+    pub network: String,
+    /// IPv4 CIDR prefixes (e.g. `10.20.0.0/16` or `203.0.113.5/32`) to route via this adapter.
+    pub prefixes: Vec<String>,
+    /// NRPT Split-DNS namespaces (`.example.com` for wildcards, `api.example.com` for exact hosts).
+    pub nrpt_namespaces: Vec<String>,
+    /// Exact non-wildcard hostnames whose A records should also get `/32` routes via this adapter.
+    pub exact_hosts: Vec<String>,
+}
+
 /// An extra HTTP and SOCKS5 proxy port pinned to one saved Wi-Fi network.
 ///
 /// Useful for API clients, CLI tools, or apps on other devices that have their
@@ -558,6 +571,65 @@ impl ProxyConfig {
 
     pub fn audit_max_bytes(&self) -> u64 {
         u64::from(self.audit_max_mb.clamp(MIN_AUDIT_MAX_MB, MAX_AUDIT_MAX_MB)) * 1024 * 1024
+    }
+
+    /// Builds a generic, config-driven L3 + Split-DNS routing plan for every secondary Wi-Fi
+    /// network referenced in `routes` (excluding `default_network`, which already owns `0.0.0.0/0`).
+    pub fn transparent_plan(&self) -> Vec<TransparentNetworkPlan> {
+        let mut plans: Vec<TransparentNetworkPlan> = Vec::new();
+        for route in &self.routes {
+            if self.default_network.as_deref() == Some(route.network.as_str()) {
+                continue;
+            }
+            let plan = if let Some(existing) = plans.iter_mut().find(|p| p.network == route.network)
+            {
+                existing
+            } else {
+                plans.push(TransparentNetworkPlan {
+                    network: route.network.clone(),
+                    prefixes: Vec::new(),
+                    nrpt_namespaces: Vec::new(),
+                    exact_hosts: Vec::new(),
+                });
+                plans.last_mut().unwrap()
+            };
+            for raw in &route.hosts {
+                let item = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+                if item.is_empty() {
+                    continue;
+                }
+                if let Ok(cidr) = item.parse::<Cidr>() {
+                    if let IpAddr::V4(ip) = cidr.address
+                        && !cidr.is_wildcard()
+                    {
+                        let mask = u32::MAX.checked_shl(32 - u32::from(cidr.prefix)).unwrap_or(0);
+                        let net = Ipv4Addr::from_bits(ip.to_bits() & mask);
+                        let prefix = format!("{net}/{}", cidr.prefix);
+                        if !plan.prefixes.contains(&prefix) {
+                            plan.prefixes.push(prefix);
+                        }
+                    }
+                    continue;
+                }
+                if let Some(suffix) = item.strip_prefix("*.") {
+                    if !suffix.is_empty() && suffix.contains('.') {
+                        let ns = format!(".{suffix}");
+                        if !plan.nrpt_namespaces.contains(&ns) {
+                            plan.nrpt_namespaces.push(ns);
+                        }
+                    }
+                } else if item.contains('.') {
+                    if !plan.nrpt_namespaces.contains(&item) {
+                        plan.nrpt_namespaces.push(item.clone());
+                    }
+                    if !plan.exact_hosts.contains(&item) {
+                        plan.exact_hosts.push(item);
+                    }
+                }
+            }
+        }
+        plans.retain(|p| !p.prefixes.is_empty() || !p.nrpt_namespaces.is_empty());
+        plans
     }
 
     /// Returns the matching block rule if `host` is restricted.
@@ -1620,5 +1692,30 @@ mod tests {
         let head = b"CONNECT api.example:443 HTTP/1.1\r\nHost: api.example:443\r\n\
             User-Agent: TestClient/1.2\r\n\r\n";
         assert_eq!(parse_user_agent(head).as_deref(), Some("TestClient/1.2"));
+    }
+
+    #[test]
+    fn builds_generic_transparent_plan_excluding_default_network() {
+        let mut proxy =
+            ProxyConfig { default_network: Some("Main-WiFi".into()), ..ProxyConfig::default() };
+        proxy.routes = vec![
+            Route { hosts: vec!["whatsapp".into()], ports: vec![], network: "Main-WiFi".into() },
+            Route {
+                hosts: vec![
+                    "*.dev.example.com".into(),
+                    "api.internal.example".into(),
+                    "10.20.30.5/24".into(),
+                    "198.51.100.7".into(),
+                ],
+                ports: vec![],
+                network: "Dev-WiFi".into(),
+            },
+        ];
+        let plan = proxy.transparent_plan();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].network, "Dev-WiFi");
+        assert_eq!(plan[0].prefixes, vec!["10.20.30.0/24", "198.51.100.7/32"]);
+        assert_eq!(plan[0].nrpt_namespaces, vec![".dev.example.com", "api.internal.example"]);
+        assert_eq!(plan[0].exact_hosts, vec!["api.internal.example"]);
     }
 }

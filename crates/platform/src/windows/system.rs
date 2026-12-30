@@ -55,6 +55,236 @@ pub fn data_folder() -> PathBuf {
     data_dir()
 }
 
+pub fn transparent_routing_state_file() -> PathBuf {
+    data_dir().join("transparent-routing-state.json")
+}
+
+/// True when transparent hotspot L3 routing & NRPT Split-DNS rules have been applied.
+pub fn transparent_routing_active() -> bool {
+    transparent_routing_state_file().exists()
+}
+
+/// One secondary Wi-Fi network's L3 IPv4 routes and Split-DNS domains to apply transparently.
+pub struct TransparentRouteSpec<'a> {
+    pub network: &'a str,
+    pub prefixes: &'a [String],
+    pub namespaces: &'a [String],
+    pub exact_hosts: &'a [String],
+}
+
+/// Prompts for UAC elevation to apply volatile Windows IPv4 routes, secondary Wi-Fi
+/// IPv4 Forwarding, and tagged NRPT Split-DNS rules purely from the user's configured
+/// secondary-network routes. Fully reversible via [`rollback_transparent_routing`].
+pub fn apply_transparent_routing(plans: &[TransparentRouteSpec<'_>]) -> io::Result<()> {
+    let dir = data_dir();
+    fs::create_dir_all(&dir)?;
+    let plan_path = dir.join("transparent-routing-plan.json");
+    let state_path = transparent_routing_state_file();
+    let script_path = dir.join("transparent-routing-apply.ps1");
+
+    let mut json = String::from("[\n");
+    for (i, spec) in plans.iter().enumerate() {
+        if i > 0 {
+            json.push_str(",\n");
+        }
+        json.push_str("  {\"network\":");
+        push_json_string(&mut json, spec.network);
+        json.push_str(",\"prefixes\":");
+        push_json_array(&mut json, spec.prefixes);
+        json.push_str(",\"namespaces\":");
+        push_json_array(&mut json, spec.namespaces);
+        json.push_str(",\"exact_hosts\":");
+        push_json_array(&mut json, spec.exact_hosts);
+        json.push('}');
+    }
+    json.push_str("\n]\n");
+    fs::write(&plan_path, json)?;
+    fs::write(&script_path, TRANSPARENT_APPLY_SCRIPT)?;
+
+    let args = format!(
+        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\" \
+         -PlanPath \"{}\" -StatePath \"{}\"",
+        script_path.display(),
+        plan_path.display(),
+        state_path.display(),
+    );
+    let args_h = HSTRING::from(args);
+    let result =
+        unsafe { ShellExecuteW(None, w!("runas"), w!("powershell.exe"), &args_h, None, SW_HIDE) };
+    if (result.0 as isize) > 32 {
+        Ok(())
+    } else {
+        Err(io::Error::other("UAC elevation for transparent routing was cancelled or failed"))
+    }
+}
+
+/// Prompts for UAC elevation to cleanly remove all `wifi-switcheroo-transparent` NRPT rules,
+/// remove volatile static routes added by Wi-Fi Switcheroo, and restore adapter Forwarding.
+pub fn rollback_transparent_routing() -> io::Result<()> {
+    let dir = data_dir();
+    fs::create_dir_all(&dir)?;
+    let state_path = transparent_routing_state_file();
+    let plan_path = dir.join("transparent-routing-plan.json");
+    let script_path = dir.join("transparent-routing-rollback.ps1");
+    fs::write(&script_path, TRANSPARENT_ROLLBACK_SCRIPT)?;
+
+    let args = format!(
+        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\" \
+         -StatePath \"{}\" -PlanPath \"{}\"",
+        script_path.display(),
+        state_path.display(),
+        plan_path.display(),
+    );
+    let args_h = HSTRING::from(args);
+    let result =
+        unsafe { ShellExecuteW(None, w!("runas"), w!("powershell.exe"), &args_h, None, SW_HIDE) };
+    if (result.0 as isize) > 32 {
+        Ok(())
+    } else {
+        Err(io::Error::other("UAC elevation for transparent routing rollback was cancelled"))
+    }
+}
+
+fn push_json_array(out: &mut String, items: &[String]) {
+    out.push('[');
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_string(out, item);
+    }
+    out.push(']');
+}
+
+fn push_json_string(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+const TRANSPARENT_APPLY_SCRIPT: &str = r#"param([string]$PlanPath, [string]$StatePath)
+$ErrorActionPreference = 'Continue'
+$tag = 'wifi-switcheroo-transparent'
+
+# Clean any prior rules from this app first so re-applying is idempotent.
+Get-DnsClientNrptRule -ErrorAction SilentlyContinue |
+  Where-Object { $_.Comment -eq $tag } |
+  ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force -ErrorAction SilentlyContinue }
+
+if (Test-Path $StatePath) {
+  try {
+    $prev = Get-Content $StatePath -Raw | ConvertFrom-Json
+    foreach ($rt in $prev.routes) {
+      Remove-NetRoute -DestinationPrefix $rt.prefix -InterfaceIndex ([int]$rt.ifIndex) -NextHop $rt.nextHop -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue
+    }
+  } catch {}
+}
+
+$plans = @(Get-Content $PlanPath -Raw | ConvertFrom-Json)
+$ssidToAlias = @{}
+$curName = $null
+foreach ($line in (netsh wlan show interfaces)) {
+  if ($line -match '^\s*Name\s*:\s*(.+)$') { $curName = $Matches[1].Trim() }
+  elseif ($curName -and $line -match '^\s*SSID\s*:\s*(.+)$') {
+    $s = $Matches[1].Trim()
+    if ($s) { $ssidToAlias[$s] = $curName }
+  }
+}
+
+$state = @{ forwarding = @(); routes = @(); nrpt_comment = $tag }
+foreach ($plan in $plans) {
+  $net = [string]$plan.network
+  if (-not $ssidToAlias.ContainsKey($net)) { continue }
+  $alias = $ssidToAlias[$net]
+  $ipcfg = Get-NetIPConfiguration -InterfaceAlias $alias -ErrorAction SilentlyContinue
+  if (-not $ipcfg) { continue }
+  $ifIndex = [int]$ipcfg.InterfaceIndex
+  $gw = ($ipcfg.IPv4DefaultGateway | Select-Object -First 1).NextHop
+  $dns = @(($ipcfg.DNSServer | Where-Object AddressFamily -eq 2).ServerAddresses | Where-Object { $_ })
+  if (-not $gw) { continue }
+
+  $iface = Get-NetIPInterface -InterfaceIndex $ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+  if ($iface) {
+    $state.forwarding += @{ ifIndex = $ifIndex; alias = $alias; previous = [string]$iface.Forwarding }
+    if ($iface.Forwarding -ne 'Enabled') {
+      Set-NetIPInterface -InterfaceIndex $ifIndex -AddressFamily IPv4 -Forwarding Enabled -ErrorAction SilentlyContinue
+    }
+  }
+
+  $seenPrefixes = @{}
+  foreach ($prefix in @($plan.prefixes)) {
+    if (-not $prefix -or $seenPrefixes.ContainsKey($prefix)) { continue }
+    $seenPrefixes[$prefix] = $true
+    if (-not (Get-NetRoute -DestinationPrefix $prefix -InterfaceIndex $ifIndex -ErrorAction SilentlyContinue)) {
+      New-NetRoute -DestinationPrefix $prefix -InterfaceIndex $ifIndex -NextHop $gw -RouteMetric 10 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null
+      $state.routes += @{ prefix = $prefix; ifIndex = $ifIndex; nextHop = $gw }
+    }
+  }
+
+  if ($dns.Count -gt 0) {
+    foreach ($ns in @($plan.namespaces)) {
+      if ($ns) {
+        Add-DnsClientNrptRule -Namespace $ns -NameServers $dns -Comment $tag -ErrorAction SilentlyContinue | Out-Null
+      }
+    }
+    foreach ($hostName in @($plan.exact_hosts)) {
+      if (-not $hostName) { continue }
+      $ips = Resolve-DnsName -Name $hostName -Server $dns[0] -Type A -DnsOnly -ErrorAction SilentlyContinue |
+        Where-Object { $_.QueryType -eq 'A' -and $_.IPAddress } |
+        ForEach-Object { $_.IPAddress }
+      foreach ($ip in $ips) {
+        if ($ip -like '127.*' -or $ip -like '169.254.*' -or $ip -eq '0.0.0.0') { continue }
+        $prefix = "$ip/32"
+        if (-not $seenPrefixes.ContainsKey($prefix)) {
+          $seenPrefixes[$prefix] = $true
+          if (-not (Get-NetRoute -DestinationPrefix $prefix -InterfaceIndex $ifIndex -ErrorAction SilentlyContinue)) {
+            New-NetRoute -DestinationPrefix $prefix -InterfaceIndex $ifIndex -NextHop $gw -RouteMetric 10 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null
+            $state.routes += @{ prefix = $prefix; ifIndex = $ifIndex; nextHop = $gw }
+          }
+        }
+      }
+    }
+  }
+}
+
+$state | ConvertTo-Json -Depth 5 | Set-Content -Path $StatePath -Encoding UTF8
+"#;
+
+const TRANSPARENT_ROLLBACK_SCRIPT: &str = r#"param([string]$StatePath, [string]$PlanPath)
+$ErrorActionPreference = 'Continue'
+$tag = 'wifi-switcheroo-transparent'
+
+Get-DnsClientNrptRule -ErrorAction SilentlyContinue |
+  Where-Object { $_.Comment -eq $tag } |
+  ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force -ErrorAction SilentlyContinue }
+
+if ($StatePath -and (Test-Path $StatePath)) {
+  try {
+    $state = Get-Content $StatePath -Raw | ConvertFrom-Json
+    foreach ($rt in $state.routes) {
+      Remove-NetRoute -DestinationPrefix $rt.prefix -InterfaceIndex ([int]$rt.ifIndex) -NextHop $rt.nextHop -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue
+    }
+    foreach ($fw in $state.forwarding) {
+      Set-NetIPInterface -InterfaceIndex ([int]$fw.ifIndex) -AddressFamily IPv4 -Forwarding $fw.previous -ErrorAction SilentlyContinue
+    }
+  } catch {}
+  Remove-Item $StatePath -Force -ErrorAction SilentlyContinue
+}
+if ($PlanPath -and (Test-Path $PlanPath)) {
+  Remove-Item $PlanPath -Force -ErrorAction SilentlyContinue
+}
+"#;
+
 pub fn open_path(path: &Path) {
     let target = HSTRING::from(path);
     unsafe { ShellExecuteW(None, w!("open"), &target, None, None, SW_SHOWNORMAL) };
@@ -385,6 +615,9 @@ pub fn apply_hotspot_proxy(proxy: &str, use_pac: bool, cli_env: bool) -> io::Res
         set_reg_sz(ENVIRONMENT_KEY, w!("HTTP_PROXY"), &url)?;
         set_reg_sz(ENVIRONMENT_KEY, w!("HTTPS_PROXY"), &url)?;
         set_reg_sz(ENVIRONMENT_KEY, w!("NO_PROXY"), &no_proxy)?;
+        let existing_wslenv = read_reg_sz(ENVIRONMENT_KEY, w!("WSLENV")).unwrap_or_default();
+        let updated_wslenv = merge_wslenv(&existing_wslenv);
+        set_reg_sz(ENVIRONMENT_KEY, w!("WSLENV"), &updated_wslenv)?;
         notify_environment_changed();
     }
     let _ = set_reg_dword(APP_STATE_KEY, MANAGED_PROXY_VALUE, 1);
@@ -412,11 +645,71 @@ pub fn clear_hotspot_proxy(clear_cli_env: bool) -> io::Result<()> {
         delete_reg_value(ENVIRONMENT_KEY, w!("HTTP_PROXY"))?;
         delete_reg_value(ENVIRONMENT_KEY, w!("HTTPS_PROXY"))?;
         delete_reg_value(ENVIRONMENT_KEY, w!("NO_PROXY"))?;
+        if let Some(existing_wslenv) = read_reg_sz(ENVIRONMENT_KEY, w!("WSLENV")) {
+            let cleaned = strip_wslenv(&existing_wslenv);
+            if cleaned.is_empty() {
+                delete_reg_value(ENVIRONMENT_KEY, w!("WSLENV"))?;
+            } else {
+                set_reg_sz(ENVIRONMENT_KEY, w!("WSLENV"), &cleaned)?;
+            }
+        }
         notify_environment_changed();
     }
     let _ = set_reg_dword(APP_STATE_KEY, MANAGED_PROXY_VALUE, 0);
     let _ = set_reg_dword(APP_STATE_KEY, MANAGED_CLI_ENV_VALUE, 0);
     Ok(())
+}
+
+const MANAGED_WSLENV_VARS: [&str; 3] = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"];
+
+fn merge_wslenv(existing: &str) -> String {
+    let mut parts: Vec<String> = existing
+        .split(':')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    for var in MANAGED_WSLENV_VARS {
+        let present = parts
+            .iter()
+            .any(|p| p.split('/').next().is_some_and(|name| name.eq_ignore_ascii_case(var)));
+        if !present {
+            parts.push(var.to_owned());
+        }
+    }
+    parts.join(":")
+}
+
+fn strip_wslenv(existing: &str) -> String {
+    existing
+        .split(':')
+        .map(str::trim)
+        .filter(|p| {
+            !p.is_empty()
+                && !p.split('/').next().is_some_and(|name| {
+                    MANAGED_WSLENV_VARS.iter().any(|var| name.eq_ignore_ascii_case(var))
+                })
+        })
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn read_reg_sz(key: PCWSTR, name: PCWSTR) -> Option<String> {
+    let mut buffer = [0u16; 2048];
+    let mut bytes = size_of_val(&buffer) as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    }
+    .is_ok();
+    ok.then(|| from_wide(&buffer))
 }
 
 fn read_reg_dword(key: PCWSTR, name: PCWSTR) -> Option<u32> {
@@ -535,5 +828,23 @@ mod tests {
             "127.0.0.1,192.168.137.0/24"
         );
         assert_eq!(firewall_remote_ip(&[]), "127.0.0.1,192.168.137.0/24");
+    }
+
+    #[test]
+    fn merges_and_strips_wslenv_cleanly() {
+        assert_eq!(merge_wslenv(""), "HTTP_PROXY:HTTPS_PROXY:NO_PROXY");
+        assert_eq!(
+            merge_wslenv("WT_SESSION:PATH/l"),
+            "WT_SESSION:PATH/l:HTTP_PROXY:HTTPS_PROXY:NO_PROXY"
+        );
+        assert_eq!(
+            merge_wslenv("WT_SESSION:HTTP_PROXY:PATH/l"),
+            "WT_SESSION:HTTP_PROXY:PATH/l:HTTPS_PROXY:NO_PROXY"
+        );
+        assert_eq!(
+            strip_wslenv("WT_SESSION:HTTP_PROXY:HTTPS_PROXY:NO_PROXY:PATH/l"),
+            "WT_SESSION:PATH/l"
+        );
+        assert_eq!(strip_wslenv("HTTP_PROXY:HTTPS_PROXY:NO_PROXY"), "");
     }
 }
