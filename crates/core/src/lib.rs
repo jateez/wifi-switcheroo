@@ -8,8 +8,8 @@ pub mod qr;
 pub mod recents;
 
 pub use audit::{
-    AuditEntry, AuditWriter, DEFAULT_AUDIT_MAX_MB, DeviceFingerprint, MAX_AUDIT_MAX_MB,
-    MIN_AUDIT_MAX_MB, RecentDevice,
+    AuditEntry, AuditRecord, AuditWriter, DEFAULT_AUDIT_MAX_MB, DeviceFingerprint,
+    MAX_AUDIT_MAX_MB, MIN_AUDIT_MAX_MB, RecentDevice,
 };
 
 pub use config::{

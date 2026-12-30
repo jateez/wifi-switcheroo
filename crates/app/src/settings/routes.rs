@@ -2,7 +2,8 @@
 
 use gpui::{AnyElement, ClipboardItem, img};
 use switcheroo_core::audit::{
-    clear_devices, clear_logs, format_bytes, read_recent_devices, total_log_bytes,
+    clear_devices, clear_logs, format_bytes, log_signature, read_recent_devices,
+    read_recent_entries, total_log_bytes,
 };
 use switcheroo_core::proxy::{DATABASE_PORTS, HOTSPOT_ADDRESS};
 use switcheroo_core::{Forward, PinnedPort, ProxyConfig, ProxyProfile, Route};
@@ -22,6 +23,14 @@ pub(super) enum Field {
     BlockedHosts,
     NewProfile,
     ClientProxy(usize),
+}
+
+/// Quick filter for the live audit activity viewer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuditFilter {
+    All,
+    RemoteOnly,
+    IssuesOnly,
 }
 
 /// Something that has a Wi-Fi network to choose.
@@ -1461,6 +1470,278 @@ impl Settings {
             )
     }
 
+    fn toggle_audit_viewer(&mut self, cx: &mut Context<Self>) {
+        self.audit_viewer_open = !self.audit_viewer_open;
+        if self.audit_viewer_open {
+            self.audit_viewer_paused = false;
+            self.refresh_audit_viewer(cx);
+            self.audit_poll_gen = self.audit_poll_gen.wrapping_add(1);
+            let poll_gen = self.audit_poll_gen;
+            self.schedule_audit_poll(poll_gen, cx);
+        } else {
+            self.audit_poll_gen = self.audit_poll_gen.wrapping_add(1);
+            self.audit_entries.clear();
+            self.audit_sig = (0, 0);
+            cx.notify();
+        }
+    }
+
+    fn toggle_audit_pause(&mut self, cx: &mut Context<Self>) {
+        self.audit_viewer_paused = !self.audit_viewer_paused;
+        self.audit_poll_gen = self.audit_poll_gen.wrapping_add(1);
+        if self.audit_viewer_open && !self.audit_viewer_paused {
+            self.refresh_audit_viewer(cx);
+            let poll_gen = self.audit_poll_gen;
+            self.schedule_audit_poll(poll_gen, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn refresh_audit_viewer(&mut self, cx: &mut Context<Self>) {
+        let path = system::audit_log_file();
+        self.audit_sig = log_signature(&path);
+        self.audit_entries = read_recent_entries(&path, 50);
+        cx.notify();
+    }
+
+    fn schedule_audit_poll(&mut self, poll_gen: u64, cx: &mut Context<Self>) {
+        let log_path = system::audit_log_file();
+        let prev = self.audit_sig;
+        let job = cx.background_spawn(async move {
+            std::thread::sleep(Duration::from_secs(2));
+            let sig = log_signature(&log_path);
+            if sig != prev { Some((sig, read_recent_entries(&log_path, 50))) } else { None }
+        });
+        cx.spawn(async move |this, cx| {
+            let changed = job.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.audit_poll_gen != poll_gen
+                    || !this.audit_viewer_open
+                    || this.audit_viewer_paused
+                {
+                    return;
+                }
+                if let Some((sig, entries)) = changed {
+                    this.audit_sig = sig;
+                    this.audit_entries = entries;
+                    cx.notify();
+                }
+                this.schedule_audit_poll(poll_gen, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn live_audit_panel(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
+        let filter = self.audit_filter;
+        let paused = self.audit_viewer_paused;
+        let filter_group = segmented_group(theme)
+            .child(segment("audit-filter-all", "All", filter == AuditFilter::All, theme).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.audit_filter = AuditFilter::All;
+                    cx.notify();
+                }),
+            ))
+            .child(
+                segment(
+                    "audit-filter-remote",
+                    "Remote only",
+                    filter == AuditFilter::RemoteOnly,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.audit_filter = AuditFilter::RemoteOnly;
+                    cx.notify();
+                })),
+            )
+            .child(
+                segment(
+                    "audit-filter-issues",
+                    "Blocked / Failed",
+                    filter == AuditFilter::IssuesOnly,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.audit_filter = AuditFilter::IssuesOnly;
+                    cx.notify();
+                })),
+            );
+
+        let rows: Vec<Div> = self
+            .audit_entries
+            .iter()
+            .filter(|e| match filter {
+                AuditFilter::All => true,
+                AuditFilter::RemoteOnly => !e.is_local(),
+                AuditFilter::IssuesOnly => e.is_issue(),
+            })
+            .take(35)
+            .map(|entry| {
+                let (bg, border, fg) = match entry.action.as_str() {
+                    "allow" => (theme.success_bg, theme.success, theme.success),
+                    "block" => (theme.error_bg, theme.error, theme.error),
+                    _ => (theme.warning_bg, theme.warning, theme.warning),
+                };
+                let target = if entry.port > 0 {
+                    format!("{}:{}", entry.host, entry.port)
+                } else {
+                    entry.host.clone()
+                };
+                let detail =
+                    entry.reason.as_deref().or(entry.network.as_deref()).unwrap_or("").to_owned();
+                let who = entry
+                    .hostname
+                    .as_deref()
+                    .map(|name| format!("{name} ({})", entry.ip))
+                    .unwrap_or_else(|| entry.ip.clone());
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .py(px(3.))
+                    .border_t_1()
+                    .border_color(theme.divider)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(theme.muted)
+                                    .child(entry.short_time().to_owned()),
+                            )
+                            .child(badge(entry.action.clone(), bg, border, fg))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(target),
+                            )
+                            .when(!detail.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if entry.is_issue() { fg } else { theme.muted })
+                                        .truncate()
+                                        .child(detail),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(theme.muted)
+                            .child(format!("{who}  \u{2022}  {}", entry.device)),
+                    )
+            })
+            .collect();
+
+        let empty = rows.is_empty();
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .border_t_1()
+            .border_color(theme.divider)
+            .px_4()
+            .py_3()
+            .bg(theme.subtle)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div().size(px(7.)).flex_none().rounded_full().bg(if paused {
+                                    theme.warning
+                                } else {
+                                    theme.success
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child(if paused {
+                                        "LIVE ACTIVITY (PAUSED)"
+                                    } else {
+                                        "LIVE ACTIVITY (2s)"
+                                    }),
+                            ),
+                    )
+                    .child(filter_group)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                button("audit-viewer-pause", theme)
+                                    .h(px(26.))
+                                    .px_2()
+                                    .text_xs()
+                                    .child(if paused { "Resume" } else { "Pause" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_audit_pause(cx);
+                                    })),
+                            )
+                            .child(
+                                button("audit-viewer-refresh", theme)
+                                    .h(px(26.))
+                                    .px_2()
+                                    .text_xs()
+                                    .child("Refresh")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_audit_viewer(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("live-audit-scroll")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .px_3()
+                    .py_1()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(theme.divider)
+                    .bg(theme.card)
+                    .when(empty, |box_div| {
+                        box_div.child(
+                            div()
+                                .py_2()
+                                .text_xs()
+                                .text_color(theme.muted)
+                                .child("No matching connections yet. New entries appear here automatically every 2 seconds."),
+                        )
+                    })
+                    .children(rows),
+            )
+    }
+
     fn audit_card(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
         let proxy = &self.config.proxy;
         let audit_on = proxy.audit_log;
@@ -1603,6 +1884,20 @@ impl Settings {
                                 .flex_none()
                                 .flex_wrap()
                                 .gap_2()
+                                .child(
+                                    button("toggle-live-audit", theme)
+                                        .when(self.audit_viewer_open, |b| {
+                                            b.border_color(theme.success).text_color(theme.success)
+                                        })
+                                        .child(if self.audit_viewer_open {
+                                            "Hide live log"
+                                        } else {
+                                            "Live log"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_audit_viewer(cx);
+                                        })),
+                                )
                                 .when(log_exists, |bar| {
                                     let target = open_log_path.clone();
                                     bar.child(
@@ -1631,10 +1926,15 @@ impl Settings {
                                             .child("Clear log")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.toml_notice = match clear_logs(&target) {
-                                                    Ok(()) => Some((
-                                                        true,
-                                                        "Cleared audit log history (kept tracked devices).".into(),
-                                                    )),
+                                                    Ok(()) => {
+                                                        this.audit_entries.clear();
+                                                        this.audit_sig = (0, 0);
+                                                        Some((
+                                                            true,
+                                                            "Cleared audit log history (kept tracked devices)."
+                                                                .into(),
+                                                        ))
+                                                    }
                                                     Err(err) => Some((
                                                         false,
                                                         format!("Could not clear log: {err}")
@@ -1648,6 +1948,7 @@ impl Settings {
                         ),
                 )
             })
+            .when(self.audit_viewer_open, |card| card.child(self.live_audit_panel(theme, cx)))
             .when(!device_rows.is_empty(), |card| {
                 let target = clear_devices_path.clone();
                 card.child(
