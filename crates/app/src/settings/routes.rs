@@ -1343,18 +1343,16 @@ impl Settings {
 
     fn apply_transparent_routing(&mut self, cx: &mut Context<Self>) {
         let plans = self.config.proxy.transparent_plan();
-        let refs: Vec<(&str, &[String], &[String], &[String])> = plans
+        let specs: Vec<system::TransparentRouteSpec<'_>> = plans
             .iter()
-            .map(|p| {
-                (
-                    p.network.as_str(),
-                    p.prefixes.as_slice(),
-                    p.nrpt_namespaces.as_slice(),
-                    p.exact_hosts.as_slice(),
-                )
+            .map(|p| system::TransparentRouteSpec {
+                network: p.network.as_str(),
+                prefixes: p.prefixes.as_slice(),
+                namespaces: p.nrpt_namespaces.as_slice(),
+                exact_hosts: p.exact_hosts.as_slice(),
             })
             .collect();
-        self.toml_notice = match system::apply_transparent_routing(&refs) {
+        self.toml_notice = match system::apply_transparent_routing(&specs) {
             Ok(()) => Some((
                 true,
                 "Requested UAC to apply volatile L3 routes & Split-DNS. Click Refresh after approving."

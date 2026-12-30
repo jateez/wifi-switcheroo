@@ -64,12 +64,18 @@ pub fn transparent_routing_active() -> bool {
     transparent_routing_state_file().exists()
 }
 
+/// One secondary Wi-Fi network's L3 IPv4 routes and Split-DNS domains to apply transparently.
+pub struct TransparentRouteSpec<'a> {
+    pub network: &'a str,
+    pub prefixes: &'a [String],
+    pub namespaces: &'a [String],
+    pub exact_hosts: &'a [String],
+}
+
 /// Prompts for UAC elevation to apply volatile Windows IPv4 routes, secondary Wi-Fi
 /// IPv4 Forwarding, and tagged NRPT Split-DNS rules purely from the user's configured
 /// secondary-network routes. Fully reversible via [`rollback_transparent_routing`].
-pub fn apply_transparent_routing(
-    plans: &[(&str, &[String], &[String], &[String])],
-) -> io::Result<()> {
+pub fn apply_transparent_routing(plans: &[TransparentRouteSpec<'_>]) -> io::Result<()> {
     let dir = data_dir();
     fs::create_dir_all(&dir)?;
     let plan_path = dir.join("transparent-routing-plan.json");
@@ -77,18 +83,18 @@ pub fn apply_transparent_routing(
     let script_path = dir.join("transparent-routing-apply.ps1");
 
     let mut json = String::from("[\n");
-    for (i, (network, prefixes, namespaces, exact_hosts)) in plans.iter().enumerate() {
+    for (i, spec) in plans.iter().enumerate() {
         if i > 0 {
             json.push_str(",\n");
         }
         json.push_str("  {\"network\":");
-        push_json_string(&mut json, network);
+        push_json_string(&mut json, spec.network);
         json.push_str(",\"prefixes\":");
-        push_json_array(&mut json, prefixes);
+        push_json_array(&mut json, spec.prefixes);
         json.push_str(",\"namespaces\":");
-        push_json_array(&mut json, namespaces);
+        push_json_array(&mut json, spec.namespaces);
         json.push_str(",\"exact_hosts\":");
-        push_json_array(&mut json, exact_hosts);
+        push_json_array(&mut json, spec.exact_hosts);
         json.push('}');
     }
     json.push_str("\n]\n");
