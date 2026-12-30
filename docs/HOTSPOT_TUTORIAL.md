@@ -43,7 +43,10 @@ This guide walks through turning a Windows PC with two (or more) Wi-Fi adapters 
    - **Allowed devices** defaults to `192.168.137.0/24` (Windows Mobile Hotspot subnet only — wildcard `0.0.0.0/0` is rejected).
 2. Click **Open Mobile hotspot settings** and turn **Mobile hotspot** **ON** (verify `192.168.137.1` turns green in readiness status).
 3. If Windows Firewall shows **Missing**, click **Allow in Windows Firewall** (creates an inbound allow rule scoped strictly to `wifi-switcheroo.exe` and `127.0.0.1,192.168.137.0/24`).
-4. *(Optional)* Save your setup under **Location profiles** (e.g. `Office HQ`) so moving between locations takes 1 click.
+4. *(Optional — Zero-Proxy Mode)* Click **Apply L3 routing (UAC)** under **Transparent hotspot routing (no-proxy L3 + Split-DNS)** to apply volatile Windows `ActiveStore` static routes, secondary-adapter IPv4 forwarding, and tagged NRPT Split-DNS rules directly from your configured `[[proxy.route]]` entries.
+   - This lets raw TCP apps (database tools, WSL2, mobile apps) route through your secondary Wi-Fi adapter transparently without manual proxy config or duplicate port forwards.
+   - Click **Rollback / Remove (UAC)** anytime to cleanly remove all routes & NRPT rules and restore forwarding (volatile routes also clear automatically on reboot).
+5. *(Optional)* Save your setup under **Location profiles** (e.g. `Office HQ`) so moving between locations takes 1 click.
 
 ---
 

@@ -2,6 +2,8 @@
 //!
 //! Logs stay strictly capped on disk using a single rotated backup file (`.1`), so the total
 //! disk usage never exceeds the configured limit even under heavy hotspot traffic.
+//! Connected-device fingerprints are tracked in a separate compact file so clearing log history
+//! does not wipe the list of recently seen devices unless the user explicitly clears devices.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -18,6 +20,7 @@ pub const MAX_AUDIT_MAX_MB: u32 = 50;
 const MAX_UA_CHARS: usize = 80;
 const MAX_HOST_CHARS: usize = 253;
 const MAX_REASON_CHARS: usize = 120;
+const MAX_TRACKED_DEVICES: usize = 64;
 const TAIL_SCAN_BYTES: u64 = 64 * 1024;
 
 /// Stable fingerprint metadata for a device connecting through the proxy.
@@ -145,7 +148,7 @@ impl AuditEntry {
     }
 }
 
-/// Summary of one recently active device extracted from the tail of the audit log.
+/// Summary of one recently active device persisted independently of log history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecentDevice {
     pub id: String,
@@ -157,13 +160,43 @@ pub struct RecentDevice {
     pub last_seen: String,
 }
 
+impl RecentDevice {
+    fn to_json_line(&self) -> String {
+        let mut out = String::with_capacity(160);
+        out.push('{');
+        push_kv(&mut out, "device", &self.id, true);
+        push_kv(&mut out, "ip", &self.ip, false);
+        if let Some(mac) = &self.mac {
+            push_kv(&mut out, "mac", mac, false);
+        }
+        if let Some(hostname) = &self.hostname {
+            push_kv(&mut out, "name", hostname, false);
+        }
+        let _ = write!(out, ",\"requests\":{},\"blocked\":{}", self.requests, self.blocked);
+        push_kv(&mut out, "ts", &self.last_seen, false);
+        out.push('}');
+        out
+    }
+
+    fn from_json_line(line: &str) -> Option<Self> {
+        let id = extract_json_str(line, "device")?;
+        let ip = extract_json_str(line, "ip")?;
+        let mac = extract_json_str(line, "mac");
+        let hostname = extract_json_str(line, "name");
+        let requests = extract_json_usize(line, "requests").unwrap_or(1);
+        let blocked = extract_json_usize(line, "blocked").unwrap_or(0);
+        let last_seen = extract_json_str(line, "ts").unwrap_or_default();
+        Some(Self { id, ip, mac, hostname, requests, blocked, last_seen })
+    }
+}
+
 struct WriterState {
-    file: Option<File>,
-    written: u64,
     file_limit: u64,
 }
 
-/// Thread-safe rotating JSONL writer that caps total disk usage (active + `.1` backup).
+/// Thread-safe rotating JSONL writer that caps total disk usage (active + `.1` backup)
+/// and releases the file handle after each write so clearing logs from the Settings window
+/// never hits Windows file-sharing locks.
 pub struct AuditWriter {
     path: PathBuf,
     inner: Mutex<WriterState>,
@@ -172,7 +205,7 @@ pub struct AuditWriter {
 impl AuditWriter {
     pub fn new(path: PathBuf, max_total_bytes: u64) -> Self {
         let file_limit = split_limit(max_total_bytes);
-        Self { path, inner: Mutex::new(WriterState { file: None, written: 0, file_limit }) }
+        Self { path, inner: Mutex::new(WriterState { file_limit }) }
     }
 
     pub fn set_max_total_bytes(&self, max_total_bytes: u64) {
@@ -184,54 +217,28 @@ impl AuditWriter {
         let mut line = entry.to_json_line();
         line.push('\n');
         let bytes = line.as_bytes();
-        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.ensure_open(&mut state).is_err() {
+        let state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(parent) = self.path.parent()
+            && fs::create_dir_all(parent).is_err()
+        {
             return;
         }
-        if state.written > 0 && state.written.saturating_add(bytes.len() as u64) > state.file_limit
-        {
-            let _ = self.rotate(&mut state);
-            if self.ensure_open(&mut state).is_err() {
-                return;
-            }
-        }
-        if let Some(file) = state.file.as_mut() {
-            if file.write_all(bytes).is_ok() {
-                state.written = state.written.saturating_add(bytes.len() as u64);
-            } else {
-                state.file = None;
-            }
-        }
-    }
-
-    fn ensure_open(&self, state: &mut WriterState) -> io::Result<()> {
-        if state.file.is_some() {
-            return Ok(());
-        }
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let existing_len = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-        if existing_len >= state.file_limit {
-            let _ = self.rotate(state);
+        if existing_len > 0 && existing_len.saturating_add(bytes.len() as u64) > state.file_limit {
+            let _ = self.rotate();
         }
-        let file = OpenOptions::new().create(true).append(true).open(&self.path)?;
-        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        state.written = len;
-        state.file = Some(file);
-        Ok(())
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&self.path) {
+            let _ = file.write_all(bytes);
+        }
+        record_device_summary(&self.path, entry);
     }
 
-    fn rotate(&self, state: &mut WriterState) -> io::Result<()> {
-        if let Some(mut file) = state.file.take() {
-            let _ = file.flush();
-        }
+    fn rotate(&self) -> io::Result<()> {
         let backup = backup_path(&self.path);
         let _ = fs::remove_file(&backup);
         if self.path.exists() {
             fs::rename(&self.path, &backup)?;
         }
-        state.written = 0;
         Ok(())
     }
 }
@@ -247,6 +254,11 @@ pub fn backup_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Path of the separate compact connected-device fingerprint registry.
+pub fn devices_path(path: &Path) -> PathBuf {
+    path.with_file_name("proxy-audit-devices.jsonl")
+}
+
 /// Combined size in bytes of the active audit log and its rotated `.1` backup.
 pub fn total_log_bytes(path: &Path) -> u64 {
     let active = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -254,7 +266,7 @@ pub fn total_log_bytes(path: &Path) -> u64 {
     active.saturating_add(backup)
 }
 
-/// Removes both the active audit log and its rotated `.1` backup.
+/// Removes both the active audit log and its rotated `.1` backup, preserving tracked devices.
 pub fn clear_logs(path: &Path) -> io::Result<()> {
     for file in [path.to_path_buf(), backup_path(path)] {
         match fs::remove_file(file) {
@@ -264,6 +276,15 @@ pub fn clear_logs(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Removes the separate tracked connected-device fingerprint registry.
+pub fn clear_devices(path: &Path) -> io::Result<()> {
+    match fs::remove_file(devices_path(path)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Formats a byte count cleanly for UI status labels (`0 B`, `42 KB`, `1.4 MB`).
@@ -280,11 +301,67 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Reads at most the last 64 KB of the active audit log and summarizes recently seen devices.
+/// Returns up to `limit` most recently active devices from the persistent device registry,
+/// falling back to scanning the tail of the active audit log if no registry exists yet.
 pub fn read_recent_devices(path: &Path, limit: usize) -> Vec<RecentDevice> {
     if limit == 0 {
         return Vec::new();
     }
+    let reg = devices_path(path);
+    if let Ok(text) = fs::read_to_string(&reg) {
+        return text.lines().filter_map(RecentDevice::from_json_line).take(limit).collect();
+    }
+    read_recent_devices_from_log(path, limit)
+}
+
+fn record_device_summary(log_path: &Path, entry: &AuditEntry) {
+    let reg = devices_path(log_path);
+    let mut devices = fs::read_to_string(&reg)
+        .map(|t| t.lines().filter_map(RecentDevice::from_json_line).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let is_blocked = entry.action == "block";
+    if let Some(pos) = devices.iter().position(|d| d.id == entry.device.id) {
+        let mut dev = devices.remove(pos);
+        dev.ip = entry.device.ip.clone();
+        if entry.device.mac.is_some() {
+            dev.mac = entry.device.mac.clone();
+        }
+        if entry.device.hostname.is_some() {
+            dev.hostname = entry.device.hostname.clone();
+        }
+        dev.requests = dev.requests.saturating_add(1);
+        if is_blocked {
+            dev.blocked = dev.blocked.saturating_add(1);
+        }
+        dev.last_seen = entry.ts.clone();
+        devices.insert(0, dev);
+    } else {
+        devices.insert(
+            0,
+            RecentDevice {
+                id: entry.device.id.clone(),
+                ip: entry.device.ip.clone(),
+                mac: entry.device.mac.clone(),
+                hostname: entry.device.hostname.clone(),
+                requests: 1,
+                blocked: usize::from(is_blocked),
+                last_seen: entry.ts.clone(),
+            },
+        );
+        devices.truncate(MAX_TRACKED_DEVICES);
+    }
+    let mut out = String::with_capacity(devices.len() * 140);
+    for dev in &devices {
+        out.push_str(&dev.to_json_line());
+        out.push('\n');
+    }
+    let tmp = reg.with_extension("jsonl.tmp");
+    if fs::write(&tmp, out).is_ok() {
+        let _ = fs::rename(&tmp, &reg);
+    }
+}
+
+fn read_recent_devices_from_log(path: &Path, limit: usize) -> Vec<RecentDevice> {
     let Ok(mut file) = File::open(path) else { return Vec::new() };
     let Ok(meta) = file.metadata() else { return Vec::new() };
     let len = meta.len();
@@ -296,9 +373,7 @@ pub fn read_recent_devices(path: &Path, limit: usize) -> Vec<RecentDevice> {
     if file.read_to_string(&mut text).is_err() {
         return Vec::new();
     }
-    let lines = text.lines();
-    // If we seeked into the middle of a line, skip the partial first fragment.
-    let lines = lines.skip(usize::from(start > 0));
+    let lines = text.lines().skip(usize::from(start > 0));
     let mut by_id: HashMap<String, RecentDevice> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     for line in lines {
@@ -423,6 +498,13 @@ fn extract_json_str(line: &str, key: &str) -> Option<String> {
     None
 }
 
+fn extract_json_usize(line: &str, key: &str) -> Option<usize> {
+    let needle = format!("\"{key}\":");
+    let start = line.find(&needle)? + needle.len();
+    let digits: String = line[start..].chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -449,7 +531,7 @@ mod tests {
     }
 
     #[test]
-    fn rotates_and_caps_disk_usage_and_summarizes_recent_devices() {
+    fn rotates_caps_disk_and_preserves_devices_when_clearing_log() {
         let dir = std::env::temp_dir().join(format!("switcheroo-audit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("proxy-audit.jsonl");
@@ -486,12 +568,16 @@ mod tests {
         assert!(total <= 2048, "expected bounded audit log <= 2048 bytes, got {total}");
         assert!(backup_path(&path).exists(), "expected rotated .1 backup file");
 
-        let recent = read_recent_devices(&path, 5);
-        assert!(!recent.is_empty());
-        assert!(recent.iter().any(|d| d.mac.as_deref() == Some("aa:bb:cc:dd:ee:01")));
-
+        // Clearing log history keeps the recent connected device registry intact.
         clear_logs(&path).unwrap();
         assert_eq!(total_log_bytes(&path), 0);
+        let recent = read_recent_devices(&path, 5);
+        assert_eq!(recent.len(), 2);
+        assert!(recent.iter().any(|d| d.mac.as_deref() == Some("aa:bb:cc:dd:ee:01")));
+
+        // Explicitly clearing devices removes the registry too.
+        clear_devices(&path).unwrap();
+        assert!(read_recent_devices(&path, 5).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
