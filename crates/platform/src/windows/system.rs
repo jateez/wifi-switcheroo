@@ -611,6 +611,9 @@ pub fn apply_hotspot_proxy(proxy: &str, use_pac: bool, cli_env: bool) -> io::Res
         set_reg_sz(ENVIRONMENT_KEY, w!("HTTP_PROXY"), &url)?;
         set_reg_sz(ENVIRONMENT_KEY, w!("HTTPS_PROXY"), &url)?;
         set_reg_sz(ENVIRONMENT_KEY, w!("NO_PROXY"), &no_proxy)?;
+        let existing_wslenv = read_reg_sz(ENVIRONMENT_KEY, w!("WSLENV")).unwrap_or_default();
+        let updated_wslenv = merge_wslenv(&existing_wslenv);
+        set_reg_sz(ENVIRONMENT_KEY, w!("WSLENV"), &updated_wslenv)?;
         notify_environment_changed();
     }
     let _ = set_reg_dword(APP_STATE_KEY, MANAGED_PROXY_VALUE, 1);
@@ -638,11 +641,71 @@ pub fn clear_hotspot_proxy(clear_cli_env: bool) -> io::Result<()> {
         delete_reg_value(ENVIRONMENT_KEY, w!("HTTP_PROXY"))?;
         delete_reg_value(ENVIRONMENT_KEY, w!("HTTPS_PROXY"))?;
         delete_reg_value(ENVIRONMENT_KEY, w!("NO_PROXY"))?;
+        if let Some(existing_wslenv) = read_reg_sz(ENVIRONMENT_KEY, w!("WSLENV")) {
+            let cleaned = strip_wslenv(&existing_wslenv);
+            if cleaned.is_empty() {
+                delete_reg_value(ENVIRONMENT_KEY, w!("WSLENV"))?;
+            } else {
+                set_reg_sz(ENVIRONMENT_KEY, w!("WSLENV"), &cleaned)?;
+            }
+        }
         notify_environment_changed();
     }
     let _ = set_reg_dword(APP_STATE_KEY, MANAGED_PROXY_VALUE, 0);
     let _ = set_reg_dword(APP_STATE_KEY, MANAGED_CLI_ENV_VALUE, 0);
     Ok(())
+}
+
+const MANAGED_WSLENV_VARS: [&str; 3] = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"];
+
+fn merge_wslenv(existing: &str) -> String {
+    let mut parts: Vec<String> = existing
+        .split(':')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    for var in MANAGED_WSLENV_VARS {
+        let present = parts
+            .iter()
+            .any(|p| p.split('/').next().is_some_and(|name| name.eq_ignore_ascii_case(var)));
+        if !present {
+            parts.push(var.to_owned());
+        }
+    }
+    parts.join(":")
+}
+
+fn strip_wslenv(existing: &str) -> String {
+    existing
+        .split(':')
+        .map(str::trim)
+        .filter(|p| {
+            !p.is_empty()
+                && !p.split('/').next().is_some_and(|name| {
+                    MANAGED_WSLENV_VARS.iter().any(|var| name.eq_ignore_ascii_case(var))
+                })
+        })
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn read_reg_sz(key: PCWSTR, name: PCWSTR) -> Option<String> {
+    let mut buffer = [0u16; 2048];
+    let mut bytes = size_of_val(&buffer) as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    }
+    .is_ok();
+    ok.then(|| from_wide(&buffer))
 }
 
 fn read_reg_dword(key: PCWSTR, name: PCWSTR) -> Option<u32> {
@@ -761,5 +824,23 @@ mod tests {
             "127.0.0.1,192.168.137.0/24"
         );
         assert_eq!(firewall_remote_ip(&[]), "127.0.0.1,192.168.137.0/24");
+    }
+
+    #[test]
+    fn merges_and_strips_wslenv_cleanly() {
+        assert_eq!(merge_wslenv(""), "HTTP_PROXY:HTTPS_PROXY:NO_PROXY");
+        assert_eq!(
+            merge_wslenv("WT_SESSION:PATH/l"),
+            "WT_SESSION:PATH/l:HTTP_PROXY:HTTPS_PROXY:NO_PROXY"
+        );
+        assert_eq!(
+            merge_wslenv("WT_SESSION:HTTP_PROXY:PATH/l"),
+            "WT_SESSION:HTTP_PROXY:PATH/l:HTTPS_PROXY:NO_PROXY"
+        );
+        assert_eq!(
+            strip_wslenv("WT_SESSION:HTTP_PROXY:HTTPS_PROXY:NO_PROXY:PATH/l"),
+            "WT_SESSION:PATH/l"
+        );
+        assert_eq!(strip_wslenv("HTTP_PROXY:HTTPS_PROXY:NO_PROXY"), "");
     }
 }
