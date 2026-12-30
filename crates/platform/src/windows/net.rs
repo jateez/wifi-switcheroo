@@ -13,6 +13,7 @@ use windows::Win32::NetworkManagement::Dns::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::Networking::WinSock::{
     AF_INET, GetNameInfoW, IP_UNICAST_IF, IPPROTO_IP, SOCKADDR, SOCKADDR_IN, SOCKET, setsockopt,
+    socklen_t,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -209,7 +210,7 @@ pub fn hostname_of(ip: Ipv4Addr) -> Option<String> {
     let status = unsafe {
         GetNameInfoW(
             ptr::from_ref(&sa).cast::<SOCKADDR>(),
-            size_of::<SOCKADDR_IN>() as i32,
+            socklen_t(size_of::<SOCKADDR_IN>() as i32),
             Some(&mut node),
             None,
             NI_NAMEREQD_FLAG,
