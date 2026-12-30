@@ -22,6 +22,7 @@ const MAX_HOST_CHARS: usize = 253;
 const MAX_REASON_CHARS: usize = 120;
 const MAX_TRACKED_DEVICES: usize = 64;
 const TAIL_SCAN_BYTES: u64 = 64 * 1024;
+const LIVE_TAIL_BYTES: u64 = 24 * 1024;
 
 /// Stable fingerprint metadata for a device connecting through the proxy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,6 +302,87 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// One parsed entry read back from `proxy-audit.jsonl` for the live activity viewer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRecord {
+    pub ts: String,
+    pub action: String,
+    pub proto: String,
+    pub host: String,
+    pub port: u16,
+    pub network: Option<String>,
+    pub device: String,
+    pub ip: String,
+    pub mac: Option<String>,
+    pub hostname: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl AuditRecord {
+    pub fn from_json_line(line: &str) -> Option<Self> {
+        let ts = extract_json_str(line, "ts")?;
+        let action = extract_json_str(line, "action")?;
+        let proto = extract_json_str(line, "proto")?;
+        let host = extract_json_str(line, "host")?;
+        let port = extract_json_usize(line, "port").unwrap_or(0) as u16;
+        let network = extract_json_str(line, "net");
+        let device = extract_json_str(line, "device")?;
+        let ip = extract_json_str(line, "ip")?;
+        let mac = extract_json_str(line, "mac");
+        let hostname = extract_json_str(line, "name");
+        let reason = extract_json_str(line, "reason");
+        Some(Self { ts, action, proto, host, port, network, device, ip, mac, hostname, reason })
+    }
+
+    /// Short `HH:MM:SS` clock portion of the UTC timestamp for compact UI display.
+    pub fn short_time(&self) -> &str {
+        self.ts.split('T').nth(1).and_then(|rest| rest.strip_suffix('Z')).unwrap_or(&self.ts)
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.ip == "127.0.0.1" || self.ip == "::1"
+    }
+
+    pub fn is_issue(&self) -> bool {
+        matches!(self.action.as_str(), "block" | "refuse" | "fail")
+    }
+}
+
+/// Fast change-detection signature `(file_len, modified_nanos)` so the live viewer skips
+/// reading disk completely when no new entries were written.
+pub fn log_signature(path: &Path) -> (u64, u128) {
+    let Ok(meta) = fs::metadata(path) else { return (0, 0) };
+    let nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    (meta.len(), nanos)
+}
+
+/// Reads at most the last 24 KB of `path` and returns up to `limit` newest audit records first.
+pub fn read_recent_entries(path: &Path, limit: usize) -> Vec<AuditRecord> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Ok(mut file) = File::open(path) else { return Vec::new() };
+    let Ok(meta) = file.metadata() else { return Vec::new() };
+    let start = meta.len().saturating_sub(LIVE_TAIL_BYTES);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut text = String::new();
+    if file.read_to_string(&mut text).is_err() {
+        return Vec::new();
+    }
+    text.lines()
+        .skip(usize::from(start > 0))
+        .rev()
+        .filter_map(AuditRecord::from_json_line)
+        .take(limit)
+        .collect()
+}
+
 /// Returns up to `limit` most recently active devices from the persistent device registry,
 /// falling back to scanning the tail of the active audit log if no registry exists yet.
 pub fn read_recent_devices(path: &Path, limit: usize) -> Vec<RecentDevice> {
@@ -567,6 +649,11 @@ mod tests {
         assert!(total > 0);
         assert!(total <= 2048, "expected bounded audit log <= 2048 bytes, got {total}");
         assert!(backup_path(&path).exists(), "expected rotated .1 backup file");
+
+        let entries = read_recent_entries(&path, 5);
+        assert!(!entries.is_empty());
+        assert_eq!(entries[0].host, "site-29.example.com");
+        assert!(log_signature(&path).0 > 0);
 
         // Clearing log history keeps the recent connected device registry intact.
         clear_logs(&path).unwrap();
