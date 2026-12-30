@@ -1,7 +1,9 @@
 //! The part of the settings window for the routing proxy.
 
 use gpui::{AnyElement, ClipboardItem, img};
-use switcheroo_core::audit::{clear_logs, format_bytes, read_recent_devices, total_log_bytes};
+use switcheroo_core::audit::{
+    clear_devices, clear_logs, format_bytes, read_recent_devices, total_log_bytes,
+};
 use switcheroo_core::proxy::{DATABASE_PORTS, HOTSPOT_ADDRESS};
 use switcheroo_core::{Forward, PinnedPort, ProxyConfig, ProxyProfile, Route};
 
@@ -1339,6 +1341,126 @@ impl Settings {
             .children(remap_strip)
     }
 
+    fn apply_transparent_routing(&mut self, cx: &mut Context<Self>) {
+        let plans = self.config.proxy.transparent_plan();
+        let specs: Vec<system::TransparentRouteSpec<'_>> = plans
+            .iter()
+            .map(|p| system::TransparentRouteSpec {
+                network: p.network.as_str(),
+                prefixes: p.prefixes.as_slice(),
+                namespaces: p.nrpt_namespaces.as_slice(),
+                exact_hosts: p.exact_hosts.as_slice(),
+            })
+            .collect();
+        self.toml_notice = match system::apply_transparent_routing(&specs) {
+            Ok(()) => Some((
+                true,
+                "Requested UAC to apply volatile L3 routes & Split-DNS. Click Refresh after approving."
+                    .into(),
+            )),
+            Err(err) => Some((false, err.to_string().into())),
+        };
+        cx.notify();
+    }
+
+    fn rollback_transparent_routing(&mut self, cx: &mut Context<Self>) {
+        self.toml_notice = match system::rollback_transparent_routing() {
+            Ok(()) => Some((
+                true,
+                "Requested UAC to remove transparent L3 routes & Split-DNS. Click Refresh after approving."
+                    .into(),
+            )),
+            Err(err) => Some((false, err.to_string().into())),
+        };
+        cx.notify();
+    }
+
+    fn transparent_routing_row(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
+        let plans = self.config.proxy.transparent_plan();
+        let active = system::transparent_routing_active();
+        let prefix_count: usize = plans.iter().map(|p| p.prefixes.len()).sum();
+        let dns_count: usize = plans.iter().map(|p| p.nrpt_namespaces.len()).sum();
+        let has_targets = !plans.is_empty();
+        let summary = if has_targets {
+            format!(
+                "From your routes: {prefix_count} CIDR/IP route{} + {dns_count} Split-DNS domain{} across {} secondary network{}.",
+                if prefix_count == 1 { "" } else { "s" },
+                if dns_count == 1 { "" } else { "s" },
+                plans.len(),
+                if plans.len() == 1 { "" } else { "s" },
+            )
+        } else {
+            "Add routes for a secondary Wi-Fi network (different from Default network) to enable transparent L3 routing."
+                .to_owned()
+        };
+
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .border_t_1()
+            .border_color(theme.divider)
+            .px_4()
+            .py_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(setting(
+                        "Transparent hotspot routing (no-proxy L3 + Split-DNS)",
+                        "Applies volatile Windows IPv4 routes, secondary-adapter forwarding, and NRPT Split-DNS from your routes so raw TCP apps (DB tools, WSL2, mobile apps) route automatically without proxy setup.",
+                        theme,
+                    ))
+                    .child(if active {
+                        badge("Active", theme.success_bg, theme.success, theme.success)
+                    } else {
+                        badge("Off", theme.subtle, theme.divider, theme.muted)
+                    }),
+            )
+            .child(div().text_xs().text_color(theme.muted).child(summary))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .when(has_targets, |bar| {
+                        let label = if active {
+                            "Re-apply L3 routing (UAC)"
+                        } else {
+                            "Apply L3 routing (UAC)"
+                        };
+                        bar.child(
+                            button("apply-transparent-routing", theme).child(label).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.apply_transparent_routing(cx);
+                                }),
+                            ),
+                        )
+                    })
+                    .when(active, |bar| {
+                        bar.child(
+                            plain_button("rollback-transparent-routing", theme)
+                                .border_color(theme.divider)
+                                .bg(theme.card)
+                                .text_color(theme.muted)
+                                .hover(move |s| {
+                                    s.border_color(theme.error)
+                                        .bg(theme.error_bg)
+                                        .text_color(theme.error)
+                                })
+                                .child("Rollback / Remove (UAC)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.rollback_transparent_routing(cx);
+                                })),
+                        )
+                    }),
+            )
+    }
+
     fn audit_card(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
         let proxy = &self.config.proxy;
         let audit_on = proxy.audit_log;
@@ -1346,7 +1468,7 @@ impl Settings {
         let log_path = system::audit_log_file();
         let used = total_log_bytes(&log_path);
         let log_exists = log_path.exists();
-        let recent = if used > 0 { read_recent_devices(&log_path, 6) } else { Vec::new() };
+        let recent = read_recent_devices(&log_path, 6);
 
         let cap_presets = [(2u32, "2 MB"), (5, "5 MB"), (10, "10 MB"), (20, "20 MB")];
         let mut cap_group = segmented_group(theme);
@@ -1362,6 +1484,7 @@ impl Settings {
 
         let open_log_path = log_path.clone();
         let clear_log_path = log_path.clone();
+        let clear_devices_path = log_path.clone();
         let audit_folder = system::data_folder();
         let device_rows: Vec<Div> = recent
             .into_iter()
@@ -1507,11 +1630,17 @@ impl Settings {
                                             })
                                             .child("Clear log")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                let _ = clear_logs(&target);
-                                                this.toml_notice = Some((
-                                                    true,
-                                                    "Cleared proxy audit log.".into(),
-                                                ));
+                                                this.toml_notice = match clear_logs(&target) {
+                                                    Ok(()) => Some((
+                                                        true,
+                                                        "Cleared audit log history (kept tracked devices).".into(),
+                                                    )),
+                                                    Err(err) => Some((
+                                                        false,
+                                                        format!("Could not clear log: {err}")
+                                                            .into(),
+                                                    )),
+                                                };
                                                 cx.notify();
                                             })),
                                     )
@@ -1520,6 +1649,7 @@ impl Settings {
                 )
             })
             .when(!device_rows.is_empty(), |card| {
+                let target = clear_devices_path.clone();
                 card.child(
                     div()
                         .flex()
@@ -1531,10 +1661,46 @@ impl Settings {
                         .py_3()
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.muted)
-                                .child("RECENT CONNECTED DEVICES (FINGERPRINTS)"),
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.muted)
+                                        .child("RECENT CONNECTED DEVICES (FINGERPRINTS)"),
+                                )
+                                .child(
+                                    plain_button("clear-audit-devices", theme)
+                                        .h(px(24.))
+                                        .px_2()
+                                        .text_xs()
+                                        .border_color(theme.divider)
+                                        .bg(theme.card)
+                                        .text_color(theme.muted)
+                                        .hover(move |s| {
+                                            s.border_color(theme.error)
+                                                .bg(theme.error_bg)
+                                                .text_color(theme.error)
+                                        })
+                                        .child("Clear devices")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toml_notice = match clear_devices(&target) {
+                                                Ok(()) => Some((
+                                                    true,
+                                                    "Cleared tracked connected devices.".into(),
+                                                )),
+                                                Err(err) => Some((
+                                                    false,
+                                                    format!("Could not clear devices: {err}")
+                                                        .into(),
+                                                )),
+                                            };
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                         .children(device_rows),
                 )
@@ -2102,6 +2268,7 @@ impl Settings {
                             .on_click(|_, _, _| system::open_hotspot_settings()),
                     ),
                 )
+                .child(self.transparent_routing_row(theme, cx))
             });
 
         section

@@ -4317,7 +4317,7 @@ dependencies = [
 
 [[package]]
 name = "switcheroo-core"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
  "toml 1.2.3+spec-1.1.0",
@@ -4325,7 +4325,7 @@ dependencies = [
 
 [[package]]
 name = "switcheroo-platform"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "socket2",
  "windows 0.101.0",
@@ -5188,7 +5188,7 @@ dependencies = [
 
 [[package]]
 name = "wifi-switcheroo"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "gpui",
  "gpui_platform",
