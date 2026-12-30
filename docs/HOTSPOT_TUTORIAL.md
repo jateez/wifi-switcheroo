@@ -71,7 +71,7 @@ All routing rules live on the Host PC. Connecting devices only point at `192.168
 
 If others share your hotspot over your authenticated Wi-Fi, you can log destinations and block restricted sites under **5. Security, audit log & device tracking**:
 
-- **Audit log (`proxy-audit.jsonl`):** turn **Enable access audit log** on and pick a disk cap (`2`, `5`, `10`, or `20 MB`). It rotates with one `.1` backup so disk usage stays within the cap. Only connection metadata is recorded (never cookies, credentials, or request bodies).
+- **Audit log (`proxy-audit.jsonl`):** turn **Enable access audit log** on and pick a disk cap (`2`, `5`, `10`, or `20 MB`). It rotates with one `.1` backup so disk usage stays within the cap. Click **Live log** to watch the latest connections update every 2 seconds right inside Settings (filter by All, Remote only, or Blocked/Failed, or click Pause; uses zero CPU when closed). Only connection metadata is recorded (never cookies, credentials, or request bodies).
 - **Device fingerprints (`proxy-audit-devices.jsonl`):** each connection is tagged with a stable `dev-xxxxxxxxxxxx` ID (derived from the client's MAC address via ARP), IP, MAC, async LAN hostname, and sanitized `User-Agent`. Recent devices show up live in Settings along with request counts and blocked attempts.
 - **Clearing history:** **Clear log** deletes `proxy-audit.jsonl` and `.1` while keeping the tracked device list. Click **Clear devices** if you want to clear the device list too.
 - **Block restricted sites:** enter domains, wildcards, or CIDRs (for example `*.restricted.example, 203.0.113.0/24`). Matching requests get `HTTP 403` / SOCKS deny and are logged with `"action":"block"`.
