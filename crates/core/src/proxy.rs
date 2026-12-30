@@ -11,6 +11,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::Config;
+use crate::audit::{DEFAULT_AUDIT_MAX_MB, MAX_AUDIT_MAX_MB, MIN_AUDIT_MAX_MB};
 
 /// Names that stand for all domains of a service.
 const SERVICES: &[(&str, &[&str])] = &[("whatsapp", &["whatsapp.com", "whatsapp.net", "wa.me"])];
@@ -164,6 +165,27 @@ pub struct ProxyConfig {
     pub ports: Vec<PinnedPort>,
     #[serde(rename = "forward", skip_serializing_if = "Vec::is_empty")]
     pub forwards: Vec<Forward>,
+    /// Write a size-bounded JSONL audit log of proxy connections and connected device fingerprints.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub audit_log: bool,
+    /// Maximum total disk budget in MB (1..=50) across the active audit log and its `.1` backup.
+    #[serde(default = "default_audit_max_mb", skip_serializing_if = "is_default_audit_max_mb")]
+    pub audit_max_mb: u32,
+    /// Domains, wildcards, or IP ranges blocked by the proxy (HTTP 403 / SOCKS deny).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_hosts: Vec<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn default_audit_max_mb() -> u32 {
+    DEFAULT_AUDIT_MAX_MB
+}
+
+fn is_default_audit_max_mb(value: &u32) -> bool {
+    *value == DEFAULT_AUDIT_MAX_MB
 }
 
 /// An extra HTTP and SOCKS5 proxy port pinned to one saved Wi-Fi network.
@@ -424,6 +446,9 @@ impl Default for ProxyConfig {
             routes: Vec::new(),
             ports: Vec::new(),
             forwards: Vec::new(),
+            audit_log: false,
+            audit_max_mb: DEFAULT_AUDIT_MAX_MB,
+            blocked_hosts: Vec::new(),
         }
     }
 }
@@ -531,6 +556,46 @@ impl ProxyConfig {
             || self.forwards.iter().any(|f| f.listen.port() == port)
     }
 
+    pub fn audit_max_bytes(&self) -> u64 {
+        u64::from(self.audit_max_mb.clamp(MIN_AUDIT_MAX_MB, MAX_AUDIT_MAX_MB)) * 1024 * 1024
+    }
+
+    /// Returns the matching block rule if `host` is restricted.
+    pub fn blocked_match(&self, host: &str) -> Option<&str> {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        self.blocked_hosts
+            .iter()
+            .find(|pattern| matched(pattern, &host).is_some())
+            .map(String::as_str)
+    }
+
+    pub fn blocked_text(&self) -> String {
+        self.blocked_hosts.join(", ")
+    }
+
+    pub fn set_blocked(&mut self, text: &str) -> Result<(), String> {
+        let mut hosts = Vec::new();
+        for item in split_list(text) {
+            if let Ok(range) = item.parse::<Cidr>() {
+                let normalized = range.to_string();
+                if !hosts.contains(&normalized) {
+                    hosts.push(normalized);
+                }
+                continue;
+            }
+            let address = item.split_once("://").map_or(item, |(_, rest)| rest);
+            let end = address.find(['/', '?', '#', ':']).unwrap_or(address.len());
+            let host = &address[..end];
+            check_host(host)?;
+            let lower = host.to_ascii_lowercase();
+            if !hosts.contains(&lower) {
+                hosts.push(lower);
+            }
+        }
+        self.blocked_hosts = hosts;
+        Ok(())
+    }
+
     pub fn allows(&self, client: IpAddr) -> bool {
         let client = client.to_canonical();
         client.is_loopback() || self.clients.iter().any(|range| range.contains(client))
@@ -571,6 +636,14 @@ impl ProxyConfig {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         if host.is_empty() {
             return None;
+        }
+        if let Some(pattern) = self.blocked_match(&host) {
+            return Some(RouteMatch {
+                host,
+                port,
+                network: None,
+                reason: format!("blocked by {pattern}"),
+            });
         }
         if let Some((route, matched_by)) = self.best_route(&host, port) {
             return Some(RouteMatch {
@@ -1045,6 +1118,19 @@ pub fn udp_header(source: SocketAddrV4) -> [u8; 10] {
     [0, 0, 0, 1, a, b, c, d, high, low]
 }
 
+/// Extracts the `User-Agent` header value from an HTTP or CONNECT request head, if present.
+pub fn parse_user_agent(head: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(head).ok()?;
+    for line in text.split("\r\n").skip(1).take_while(|line| !line.is_empty()) {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("user-agent")
+        {
+            return crate::audit::sanitize_user_agent(value);
+        }
+    }
+    None
+}
+
 /// Reads the head of a proxy request, up to and including the empty line.
 pub fn parse_http(head: &[u8]) -> Option<Request> {
     let text = std::str::from_utf8(head).ok()?;
@@ -1517,5 +1603,22 @@ mod tests {
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), saved);
         // Settings files from before the proxy existed keep it off.
         assert!(!toml::from_str::<Config>("periodic_check = true").unwrap().proxy.enabled);
+    }
+
+    #[test]
+    fn blocks_restricted_hosts_and_extracts_user_agent() {
+        let mut proxy = ProxyConfig::default();
+        proxy.set_blocked("*.restricted.example, 203.0.113.0/24, blocked.test").unwrap();
+        assert_eq!(proxy.blocked_match("sub.restricted.example"), Some("*.restricted.example"));
+        assert_eq!(proxy.blocked_match("203.0.113.42"), Some("203.0.113.0/24"));
+        assert_eq!(proxy.blocked_match("allowed.example"), None);
+
+        let explained = proxy.explain("https://sub.restricted.example/login").unwrap();
+        assert_eq!(explained.network, None);
+        assert_eq!(explained.reason, "blocked by *.restricted.example");
+
+        let head = b"CONNECT api.example:443 HTTP/1.1\r\nHost: api.example:443\r\n\
+            User-Agent: TestClient/1.2\r\n\r\n";
+        assert_eq!(parse_user_agent(head).as_deref(), Some("TestClient/1.2"));
     }
 }
