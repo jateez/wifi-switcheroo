@@ -1,6 +1,7 @@
 //! The part of the settings window for the routing proxy.
 
 use gpui::{AnyElement, ClipboardItem, img};
+use switcheroo_core::audit::{clear_logs, format_bytes, read_recent_devices, total_log_bytes};
 use switcheroo_core::proxy::{DATABASE_PORTS, HOTSPOT_ADDRESS};
 use switcheroo_core::{Forward, PinnedPort, ProxyConfig, ProxyProfile, Route};
 
@@ -16,6 +17,7 @@ pub(super) enum Field {
     ForwardTo(usize),
     ForwardPort(usize),
     Clients,
+    BlockedHosts,
     NewProfile,
     ClientProxy(usize),
 }
@@ -55,6 +57,7 @@ impl Settings {
                 proxy.forwards.get(i).map(|f| f.listen.port().to_string()).unwrap_or_default()
             }
             Field::Clients => proxy.clients_text(),
+            Field::BlockedHosts => proxy.blocked_text(),
             Field::ClientProxy(i) => {
                 self.config.client.hotspots.get(i).map(|h| h.proxy.clone()).unwrap_or_default()
             }
@@ -118,6 +121,7 @@ impl Settings {
             },
             (Field::ForwardPort(i), _) => proxy.set_forward_port(i, &edit.draft),
             (Field::Clients, _) => proxy.set_clients(&edit.draft),
+            (Field::BlockedHosts, _) => proxy.set_blocked(&edit.draft),
             (Field::NewProfile | Field::ClientProxy(_), _) => Ok(()),
         };
         match result {
@@ -358,6 +362,7 @@ impl Settings {
             Field::ForwardTo(i) => ("forward-to", i).into(),
             Field::ForwardPort(i) => ("forward-port", i).into(),
             Field::Clients => "clients".into(),
+            Field::BlockedHosts => "blocked-hosts".into(),
             Field::NewProfile => "new-profile".into(),
             Field::ClientProxy(i) => ("client-proxy", i).into(),
         };
@@ -997,14 +1002,16 @@ impl Settings {
         let copied = text.clone();
         let was_copied = self.copied.as_deref() == Some(id);
         let label = if was_copied { "Copied \u{2713}" } else { "Copy" };
-        row(theme, false).child(setting(title, detail, theme)).child(
+        row(theme, false).flex_wrap().child(setting(title, detail, theme)).child(
             button(id, theme)
                 .flex_none()
+                .max_w_full()
                 .aria_label(format!("Copy {text}"))
                 .when(was_copied, |b| b.border_color(theme.success))
-                .child(text)
+                .child(div().min_w_0().truncate().child(text))
                 .child(
                     div()
+                        .flex_none()
                         .ml_2()
                         .text_color(if was_copied { theme.success } else { theme.muted })
                         .child(label),
@@ -1330,6 +1337,208 @@ impl Settings {
                 )
             })
             .children(remap_strip)
+    }
+
+    fn audit_card(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
+        let proxy = &self.config.proxy;
+        let audit_on = proxy.audit_log;
+        let cap_mb = proxy.audit_max_mb.clamp(1, 50);
+        let log_path = system::audit_log_file();
+        let used = total_log_bytes(&log_path);
+        let log_exists = log_path.exists();
+        let recent = if used > 0 { read_recent_devices(&log_path, 6) } else { Vec::new() };
+
+        let cap_presets = [(2u32, "2 MB"), (5, "5 MB"), (10, "10 MB"), (20, "20 MB")];
+        let mut cap_group = segmented_group(theme);
+        for (mb, label) in cap_presets {
+            cap_group = cap_group.child(
+                segment(("audit-cap", mb as usize), label, cap_mb == mb, theme).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.change_proxy(cx, |proxy| proxy.audit_max_mb = mb);
+                    }),
+                ),
+            );
+        }
+
+        let open_log_path = log_path.clone();
+        let clear_log_path = log_path.clone();
+        let audit_folder = system::data_folder();
+        let device_rows: Vec<Div> = recent
+            .into_iter()
+            .map(|dev| {
+                let mut meta = dev.ip.clone();
+                if let Some(mac) = &dev.mac {
+                    meta.push_str("  \u{2022}  ");
+                    meta.push_str(mac);
+                }
+                if let Some(name) = &dev.hostname {
+                    meta.push_str("  \u{2022}  ");
+                    meta.push_str(name);
+                }
+                let req_label =
+                    format!("{} req{}", dev.requests, if dev.requests == 1 { "" } else { "s" });
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .py_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(badge(dev.id, theme.subtle, theme.divider, theme.text))
+                            .child(div().text_xs().text_color(theme.muted).truncate().child(meta)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_2()
+                            .child(badge(req_label, theme.subtle, theme.divider, theme.muted))
+                            .when(dev.blocked > 0, |row| {
+                                row.child(badge(
+                                    format!("{} blocked", dev.blocked),
+                                    theme.error_bg,
+                                    theme.error,
+                                    theme.error,
+                                ))
+                            }),
+                    )
+            })
+            .collect();
+
+        card(theme)
+            .child(
+                row(theme, true)
+                    .child(setting(
+                        "5. Security, audit log & device tracking",
+                        "Log proxied destinations with connected device fingerprints (ID, IP, MAC, hostname, User-Agent) in a disk-capped JSONL log, and block restricted sites.",
+                        theme,
+                    ))
+                    .child(
+                        switch("audit-log", "Enable access audit log", audit_on, theme).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.change_proxy(cx, |proxy| proxy.audit_log = !audit_on);
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                row(theme, false)
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(150.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Block restricted sites"),
+                    )
+                    .child(self.text_box(
+                        Field::BlockedHosts,
+                        proxy.blocked_text(),
+                        "e.g. *.restricted.example, 203.0.113.0/24",
+                        "Blocked domains, wildcards, or IP ranges",
+                        theme,
+                        cx,
+                    )),
+            )
+            .children(self.edit_error(&[Field::BlockedHosts], theme))
+            .when(audit_on || used > 0, |card| {
+                card.child(
+                    row(theme, false)
+                        .flex_wrap()
+                        .child(setting(
+                            "Max log disk space",
+                            "Rotates with 1 backup (.1) so total log size never exceeds this cap.",
+                            theme,
+                        ))
+                        .child(cap_group),
+                )
+                .child(
+                    row(theme, false)
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme.muted)
+                                .child(format!(
+                                    "Audit log usage: {} / {} MB  \u{2022}  proxy-audit.jsonl",
+                                    format_bytes(used),
+                                    cap_mb
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .flex_wrap()
+                                .gap_2()
+                                .when(log_exists, |bar| {
+                                    let target = open_log_path.clone();
+                                    bar.child(
+                                        button("open-audit-log", theme)
+                                            .child("Open log")
+                                            .on_click(move |_, _, _| system::open_path(&target)),
+                                    )
+                                })
+                                .child(
+                                    button("open-audit-folder", theme)
+                                        .child("Open folder")
+                                        .on_click(move |_, _, _| system::open_path(&audit_folder)),
+                                )
+                                .when(used > 0, |bar| {
+                                    let target = clear_log_path.clone();
+                                    bar.child(
+                                        plain_button("clear-audit-log", theme)
+                                            .border_color(theme.divider)
+                                            .bg(theme.card)
+                                            .text_color(theme.muted)
+                                            .hover(move |s| {
+                                                s.border_color(theme.error)
+                                                    .bg(theme.error_bg)
+                                                    .text_color(theme.error)
+                                            })
+                                            .child("Clear log")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let _ = clear_logs(&target);
+                                                this.toml_notice = Some((
+                                                    true,
+                                                    "Cleared proxy audit log.".into(),
+                                                ));
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+            })
+            .when(!device_rows.is_empty(), |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .border_t_1()
+                        .border_color(theme.divider)
+                        .px_4()
+                        .py_3()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.muted)
+                                .child("RECENT CONNECTED DEVICES (FINGERPRINTS)"),
+                        )
+                        .children(device_rows),
+                )
+            })
     }
 
     pub(super) fn routing(&self, theme: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -1905,5 +2114,6 @@ impl Settings {
             .child(pinned_ports)
             .child(forwards)
             .child(devices)
+            .child(self.audit_card(theme, cx))
     }
 }

@@ -47,6 +47,19 @@ pub fn recent_apps_file() -> PathBuf {
     data_dir().join("recent_apps.toml")
 }
 
+pub fn audit_log_file() -> PathBuf {
+    data_dir().join("proxy-audit.jsonl")
+}
+
+pub fn data_folder() -> PathBuf {
+    data_dir()
+}
+
+pub fn open_path(path: &Path) {
+    let target = HSTRING::from(path);
+    unsafe { ShellExecuteW(None, w!("open"), &target, None, None, SW_SHOWNORMAL) };
+}
+
 fn data_dir() -> PathBuf {
     let folder = env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(env::temp_dir);
     folder.join("wifi-switcheroo")

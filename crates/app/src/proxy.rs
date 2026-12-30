@@ -13,9 +13,14 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::thread::{self, JoinHandle, Scope};
 use std::time::{Duration, Instant};
 
-use switcheroo_core::proxy::{Request, free_adapter, parse_http, parse_udp, udp_header};
-use switcheroo_core::{Config, Forward, PinnedPort, ProxyConfig};
+use switcheroo_core::proxy::{
+    Request, free_adapter, parse_http, parse_udp, parse_user_agent, udp_header,
+};
+use switcheroo_core::{
+    AuditEntry, AuditWriter, Config, DeviceFingerprint, Forward, PinnedPort, ProxyConfig,
+};
 use switcheroo_platform::net::{self, Adapter};
+use switcheroo_platform::system;
 use switcheroo_platform::wifi::Wifi;
 const MAX_CONNECTIONS: usize = 512;
 const MAX_HEAD: usize = 32 * 1024;
@@ -34,6 +39,8 @@ const UDP_CHECK: Duration = Duration::from_secs(1);
 /// How long a UDP destination that could not be reached is ignored.
 const UDP_AGAIN: Duration = Duration::from_secs(10);
 const MAX_UDP_TARGETS: usize = 1024;
+const DEVICE_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_CACHED_DEVICES: usize = 256;
 
 /// A running proxy. Stops accepting connections when dropped.
 pub struct Proxy {
@@ -54,10 +61,101 @@ enum ListenerKind {
 struct Shared {
     config: RwLock<Config>,
     links: Links,
+    devices: Arc<DeviceRegistry>,
+    audit: AuditWriter,
     stopping: AtomicBool,
     active: AtomicUsize,
     /// Prints every connection. Off in the tray, so visited sites are not recorded.
     verbose: bool,
+}
+
+struct AuditEvent<'a> {
+    action: &'static str,
+    proto: &'static str,
+    host: &'a str,
+    port: u16,
+    network: Option<String>,
+    reason: Option<String>,
+    user_agent: Option<String>,
+}
+
+struct CachedDevice {
+    mac: Option<String>,
+    hostname: Option<String>,
+    checked: Instant,
+    resolving_host: bool,
+}
+
+#[derive(Default)]
+struct DeviceRegistry {
+    entries: Mutex<HashMap<IpAddr, CachedDevice>>,
+}
+
+impl DeviceRegistry {
+    fn fingerprint(self: &Arc<Self>, ip: IpAddr, user_agent: Option<String>) -> DeviceFingerprint {
+        let ip = ip.to_canonical();
+        let (mac, hostname) = match ip {
+            IpAddr::V4(v4) if !v4.is_loopback() => self.lookup_v4(v4),
+            _ => (None, None),
+        };
+        DeviceFingerprint::new(ip.to_string(), mac, hostname, user_agent)
+    }
+
+    fn lookup_v4(self: &Arc<Self>, ip: Ipv4Addr) -> (Option<String>, Option<String>) {
+        let key = IpAddr::V4(ip);
+        let now = Instant::now();
+        let (need_mac, need_host, existing) = {
+            let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            match entries.get(&key) {
+                Some(entry) if now.duration_since(entry.checked) < DEVICE_CACHE_TTL => {
+                    (false, false, Some((entry.mac.clone(), entry.hostname.clone())))
+                }
+                Some(entry) => (
+                    true,
+                    !entry.resolving_host,
+                    Some((entry.mac.clone(), entry.hostname.clone())),
+                ),
+                None => (true, true, None),
+            }
+        };
+        if !need_mac {
+            return existing.unwrap_or((None, None));
+        }
+        // SendARP checks the local kernel ARP cache first (~0.1 ms for connected LAN peers).
+        let mac = net::mac_of(ip).or_else(|| existing.as_ref().and_then(|(m, _)| m.clone()));
+        let hostname = existing.and_then(|(_, h)| h);
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            if entries.len() >= MAX_CACHED_DEVICES && !entries.contains_key(&key) {
+                entries.clear();
+            }
+            let entry = entries.entry(key).or_insert(CachedDevice {
+                mac: None,
+                hostname: None,
+                checked: now,
+                resolving_host: false,
+            });
+            entry.mac = mac.clone();
+            entry.checked = now;
+            if need_host {
+                entry.resolving_host = true;
+            }
+        }
+        if need_host {
+            let registry = Arc::clone(self);
+            let _ = thread::Builder::new().name("device-name".into()).spawn(move || {
+                let resolved = net::hostname_of(ip);
+                let mut entries = registry.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(entry) = entries.get_mut(&key) {
+                    if resolved.is_some() {
+                        entry.hostname = resolved;
+                    }
+                    entry.resolving_host = false;
+                }
+            });
+        }
+        (mac, hostname)
+    }
 }
 
 impl Proxy {
@@ -79,9 +177,12 @@ impl Proxy {
             }
             listeners.push((listen(forward.listen)?, ListenerKind::Forward(forward.clone())));
         }
+        let audit_max = config.proxy.audit_max_bytes();
         let shared = Arc::new(Shared {
             config: RwLock::new(config),
             links: Links::default(),
+            devices: Arc::new(DeviceRegistry::default()),
+            audit: AuditWriter::new(system::audit_log_file(), audit_max),
             stopping: AtomicBool::new(false),
             active: AtomicUsize::new(0),
             verbose,
@@ -116,6 +217,7 @@ impl Proxy {
 
     /// Applies new rules to new connections, without closing the open ones.
     pub fn set_config(&self, config: Config) {
+        self.shared.audit.set_max_total_bytes(config.proxy.audit_max_bytes());
         *self.shared.config.write().unwrap_or_else(PoisonError::into_inner) = config;
     }
 
@@ -154,6 +256,19 @@ fn accept_all(listener: &TcpListener, kind: &ListenerKind, shared: &Arc<Shared>)
         };
         if !shared.config().proxy.allows(from.ip()) {
             shared.log(format_args!("refused {}: not in `clients`", from.ip()));
+            let caller = Caller { address: from.ip().to_canonical(), is_local: false, app: None };
+            shared.audit(
+                &caller,
+                AuditEvent {
+                    action: "refuse",
+                    proto: "TCP",
+                    host: "-",
+                    port: listener.local_addr().map(|a| a.port()).unwrap_or(0),
+                    network: None,
+                    reason: Some("not in allowed clients".into()),
+                    user_agent: None,
+                },
+            );
             continue;
         }
         if shared.active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
@@ -193,6 +308,22 @@ impl Shared {
             // Not `println!`, which panics when the output was closed.
             let _ = writeln!(io::stdout(), "{text}");
         }
+    }
+
+    fn audit(&self, caller: &Caller, event: AuditEvent<'_>) {
+        if !self.config().proxy.audit_log {
+            return;
+        }
+        let device = self.devices.fingerprint(caller.address, event.user_agent);
+        let app = caller
+            .app
+            .as_deref()
+            .map(|path| path.rsplit(['\\', '/']).next().unwrap_or(path).to_owned());
+        let entry = AuditEntry::now(event.action, event.proto, event.host, event.port, device)
+            .with_network(event.network)
+            .with_reason(event.reason)
+            .with_app(app);
+        self.audit.record(&entry);
     }
 }
 
@@ -238,6 +369,7 @@ fn serve(
     }
     // Bytes after the request that already belong to the destination.
     let mut early = Vec::new();
+    let mut user_agent = None;
     let (host, port, reply) = if first[0] == 5 {
         match read_socks(&mut client)? {
             Socks::Connect(host, port) => (host, port, Reply::Socks),
@@ -247,6 +379,7 @@ fn serve(
         let mut head = Vec::new();
         let end = read_head(&mut client, &mut head)?;
         early = head.split_off(end);
+        user_agent = parse_user_agent(&head);
         match parse_http(&head) {
             Some(Request::Connect { host, port }) => (host, port, Reply::Tunnel),
             Some(Request::Forward { host, port, head }) => (host, port, Reply::Forward(head)),
@@ -256,13 +389,66 @@ fn serve(
         }
     };
 
+    let proto = match &reply {
+        Reply::Tunnel => "CONNECT",
+        Reply::Forward(_) => "HTTP",
+        Reply::Socks => "SOCKS5",
+    };
+    let config = shared.config();
+    if let Some(pattern) = config.proxy.blocked_match(&host) {
+        let reason = format!("blocked by {pattern}");
+        shared.log(format_args!("{host}:{port} BLOCKED: {reason}"));
+        shared.audit(
+            caller,
+            AuditEvent {
+                action: "block",
+                proto,
+                host: &host,
+                port,
+                network: None,
+                reason: Some(reason.clone()),
+                user_agent,
+            },
+        );
+        return match reply {
+            Reply::Socks => client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]),
+            _ => refuse(&mut client, "403 Forbidden", &reason),
+        };
+    }
+
     let networks = match pinned {
         Some(network) => vec![network.to_owned()],
-        None => shared.config().proxy_networks(&host, port, caller.app.as_deref()),
+        None => config.proxy_networks(&host, port, caller.app.as_deref()),
     };
     let mut server = match open(&host, port, &networks, caller, shared) {
-        Ok(server) => server,
+        Ok((server, via)) => {
+            shared.audit(
+                caller,
+                AuditEvent {
+                    action: "allow",
+                    proto,
+                    host: &host,
+                    port,
+                    network: Some(via),
+                    reason: None,
+                    user_agent,
+                },
+            );
+            server
+        }
         Err(problem) => {
+            shared.audit(
+                caller,
+                AuditEvent {
+                    action: "fail",
+                    proto,
+                    host: &host,
+                    port,
+                    network: None,
+                    reason: Some(problem.clone()),
+                    user_agent,
+                },
+            );
             return match reply {
                 Reply::Socks => client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]),
                 _ => refuse(&mut client, "502 Bad Gateway", &problem),
@@ -287,15 +473,59 @@ fn serve_forward(
     shared: &Shared,
 ) -> io::Result<()> {
     let Some((host, port)) = forward.target() else { return Ok(()) };
+    let config = shared.config();
+    if let Some(pattern) = config.proxy.blocked_match(&host) {
+        shared.audit(
+            caller,
+            AuditEvent {
+                action: "block",
+                proto: "FORWARD",
+                host: &host,
+                port,
+                network: None,
+                reason: Some(format!("blocked by {pattern}")),
+                user_agent: None,
+            },
+        );
+        return Ok(());
+    }
     let networks = match &forward.network {
         Some(network) => vec![network.clone()],
-        None => shared.config().proxy_networks(&host, port, caller.app.as_deref()),
+        None => config.proxy_networks(&host, port, caller.app.as_deref()),
     };
     let _ = client.set_nodelay(true);
     match open(&host, port, &networks, caller, shared) {
-        Ok(server) => relay(client, server),
+        Ok((server, via)) => {
+            shared.audit(
+                caller,
+                AuditEvent {
+                    action: "allow",
+                    proto: "FORWARD",
+                    host: &host,
+                    port,
+                    network: Some(via),
+                    reason: None,
+                    user_agent: None,
+                },
+            );
+            relay(client, server)
+        }
         // There is no way to tell the client why, so the connection just closes.
-        Err(_) => Ok(()),
+        Err(problem) => {
+            shared.audit(
+                caller,
+                AuditEvent {
+                    action: "fail",
+                    proto: "FORWARD",
+                    host: &host,
+                    port,
+                    network: None,
+                    reason: Some(problem),
+                    user_agent: None,
+                },
+            );
+            Ok(())
+        }
     }
 }
 
@@ -445,14 +675,14 @@ fn find(
     Ok(Target { addresses, adapter, via })
 }
 
-/// Connects to the destination through one of `networks`.
+/// Connects to the destination through one of `networks`, returning the stream and route label.
 fn open(
     host: &str,
     port: u16,
     networks: &[String],
     caller: &Caller,
     shared: &Shared,
-) -> Result<TcpStream, String> {
+) -> Result<(TcpStream, String), String> {
     let connect = || {
         let target = find(host, networks, caller, shared)?;
         let mut problem = String::new();
@@ -462,7 +692,7 @@ fn open(
                 Ok(server) => {
                     let _ = server.set_nodelay(true);
                     shared.log(format_args!("{host}:{port} -> {}", target.via));
-                    return Ok(server);
+                    return Ok((server, target.via));
                 }
                 Err(e) => problem = format!("cannot reach {host} through {}: {e}", target.via),
             }
@@ -579,14 +809,60 @@ impl UdpRelay {
         pinned: Option<&str>,
         shared: &'scope Shared,
     ) -> Result<(Arc<UdpSocket>, SocketAddrV4), String> {
+        let config = shared.config();
+        if let Some(pattern) = config.proxy.blocked_match(host) {
+            let reason = format!("blocked by {pattern}");
+            shared.audit(
+                caller,
+                AuditEvent {
+                    action: "block",
+                    proto: "UDP",
+                    host,
+                    port,
+                    network: None,
+                    reason: Some(reason.clone()),
+                    user_agent: None,
+                },
+            );
+            return Err(reason);
+        }
         let networks = match pinned {
             Some(network) => vec![network.to_owned()],
-            None => shared.config().proxy_networks(host, port, caller.app.as_deref()),
+            None => config.proxy_networks(host, port, caller.app.as_deref()),
         };
-        let target = find(host, &networks, caller, shared)?;
+        let target = match find(host, &networks, caller, shared) {
+            Ok(target) => target,
+            Err(problem) => {
+                shared.audit(
+                    caller,
+                    AuditEvent {
+                        action: "fail",
+                        proto: "UDP",
+                        host,
+                        port,
+                        network: None,
+                        reason: Some(problem.clone()),
+                        user_agent: None,
+                    },
+                );
+                return Err(problem);
+            }
+        };
         let address = target.addresses.first().ok_or("the name has no address")?;
         let address = SocketAddrV4::new(*address, port);
         shared.log(format_args!("udp {host}:{port} -> {}", target.via));
+        shared.audit(
+            caller,
+            AuditEvent {
+                action: "allow",
+                proto: "UDP",
+                host,
+                port,
+                network: Some(target.via),
+                reason: None,
+                user_agent: None,
+            },
+        );
         if let Some((_, socket)) = outside.iter().find(|(adapter, _)| *adapter == target.adapter) {
             return Ok((socket.clone(), address));
         }
@@ -945,5 +1221,19 @@ mod tests {
         assert!(is_this_pc(Ipv4Addr::UNSPECIFIED));
         assert!(is_this_pc(Ipv4Addr::new(169, 254, 1, 1)));
         assert!(!is_this_pc(Ipv4Addr::new(93, 184, 216, 34)));
+    }
+
+    #[test]
+    fn blocks_restricted_destinations() {
+        let mut config = Config::default();
+        config.proxy.blocked_hosts = vec!["*.restricted.example".into()];
+        let proxy = proxy(config);
+        let answer = String::from_utf8(exchange(
+            &proxy,
+            &[b"CONNECT secret.restricted.example:443 HTTP/1.1\r\n\r\n"],
+        ))
+        .unwrap();
+        assert!(answer.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+        assert!(answer.contains("blocked by *.restricted.example"));
     }
 }

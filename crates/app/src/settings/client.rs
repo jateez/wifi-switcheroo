@@ -237,6 +237,75 @@ impl Settings {
         rows
     }
 
+    fn command_copy_row(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        detail: &'static str,
+        command: String,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let cmd = command.clone();
+        let box_cmd = command.clone();
+        let was_copied = self.copied.as_deref() == Some(id);
+        let label = if was_copied { "Copied \u{2713}" } else { "Copy" };
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .border_t_1()
+            .border_color(theme.divider)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(setting(title, detail, theme))
+                    .child(
+                        button(id, theme)
+                            .flex_none()
+                            .aria_label(format!("Copy {title} command"))
+                            .when(was_copied, |b| {
+                                b.border_color(theme.success).text_color(theme.success)
+                            })
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
+                                this.copied = Some(id.to_owned());
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id((id, 1usize))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(if was_copied { theme.success } else { theme.divider })
+                    .bg(theme.subtle)
+                    .hover(move |s| s.border_color(theme.border))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(theme.muted)
+                    .child(command)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(box_cmd.clone()));
+                        this.copied = Some(id.to_owned());
+                        cx.notify();
+                    })),
+            )
+    }
+
     pub(super) fn hotspot_client(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
         let client = &self.config.client;
         let has_config = !client.is_default();
@@ -489,7 +558,10 @@ impl Settings {
             .map(|r| r.proxy.as_str())
             .or_else(|| client.hotspots.first().map(|r| r.proxy.as_str()))
             .unwrap_or(DEFAULT_HOTSPOT_PROXY);
-        let host = active_proxy.split(':').next().unwrap_or("192.168.137.1");
+        let host = active_proxy
+            .rsplit_once(':')
+            .map(|(h, _)| h.trim_matches(['[', ']']))
+            .unwrap_or("192.168.137.1");
         let bash_cmd = format!(
             "export HTTP_PROXY=\"http://{active_proxy}\" HTTPS_PROXY=\"http://{active_proxy}\" http_proxy=\"http://{active_proxy}\" https_proxy=\"http://{active_proxy}\" NO_PROXY=\"localhost,127.0.0.1,::1,{host}\" no_proxy=\"localhost,127.0.0.1,::1,{host}\""
         );
@@ -504,7 +576,7 @@ impl Settings {
                     theme,
                 )),
             )
-            .child(self.copy_row(
+            .child(self.command_copy_row(
                 "copy-bash-proxy",
                 "WSL / macOS / Bash",
                 "Sets HTTP_PROXY, HTTPS_PROXY, and safe NO_PROXY for the current shell.",
@@ -512,7 +584,7 @@ impl Settings {
                 theme,
                 cx,
             ))
-            .child(self.copy_row(
+            .child(self.command_copy_row(
                 "copy-ps-proxy",
                 "Windows PowerShell",
                 "Sets proxy env vars for the current PowerShell window.",
