@@ -1,24 +1,29 @@
 //! Connections and name lookups through one chosen network adapter.
 
+use std::fmt::Write as _;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::windows::io::AsRawSocket;
 use std::path::PathBuf;
+use std::ptr;
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use windows::Win32::NetworkManagement::Dns::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::Networking::WinSock::{
-    AF_INET, IP_UNICAST_IF, IPPROTO_IP, SOCKADDR_IN, SOCKET, setsockopt,
+    AF_INET, GetNameInfoW, IP_UNICAST_IF, IPPROTO_IP, SOCKADDR, SOCKADDR_IN, SOCKET, setsockopt,
+    socklen_t,
 };
 use windows::core::{HSTRING, PCWSTR};
 
 use super::foreground::process_path;
+use super::from_wide;
 
 const ERROR_BUFFER_OVERFLOW: u32 = 111;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const TYPE_A: u16 = 1;
+const NI_NAMEREQD_FLAG: i32 = 0x04;
 const KEEPALIVE: Duration = Duration::from_secs(60);
 
 /// A network adapter that has an IPv4 address.
@@ -170,6 +175,53 @@ fn send_through(socket: &impl AsRawSocket, adapter: &Adapter) -> io::Result<()> 
 pub fn keep_alive(stream: &TcpStream) -> io::Result<()> {
     let settings = TcpKeepalive::new().with_time(KEEPALIVE).with_interval(KEEPALIVE / 6);
     socket2::SockRef::from(stream).set_tcp_keepalive(&settings)
+}
+
+/// Looks up the hardware MAC address of a LAN or hotspot IPv4 device via Windows ARP.
+pub fn mac_of(ip: Ipv4Addr) -> Option<String> {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return None;
+    }
+    let dest = u32::from_ne_bytes(ip.octets());
+    let mut mac = [0u8; 8];
+    let mut len = 6u32;
+    let status = unsafe { SendARP(dest, 0, mac.as_mut_ptr().cast(), &mut len) };
+    if status != 0 || len == 0 || (len as usize) > mac.len() {
+        return None;
+    }
+    let mut out = String::with_capacity((len as usize) * 3);
+    for (i, byte) in mac[..len as usize].iter().enumerate() {
+        if i > 0 {
+            out.push(':');
+        }
+        let _ = write!(out, "{byte:02x}");
+    }
+    Some(out)
+}
+
+/// Best-effort reverse lookup (mDNS / NetBIOS / ICS DHCP / PTR) for a LAN IPv4 device name.
+pub fn hostname_of(ip: Ipv4Addr) -> Option<String> {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return None;
+    }
+    let mut sa = SOCKADDR_IN { sin_family: AF_INET, ..Default::default() };
+    sa.sin_addr.S_un.S_addr = u32::from_ne_bytes(ip.octets());
+    let mut node = [0u16; 256];
+    let status = unsafe {
+        GetNameInfoW(
+            ptr::from_ref(&sa).cast::<SOCKADDR>(),
+            socklen_t(size_of::<SOCKADDR_IN>() as i32),
+            Some(&mut node),
+            None,
+            NI_NAMEREQD_FLAG,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let name = from_wide(&node);
+    let trimmed = name.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == ip.to_string() { None } else { Some(trimmed.to_owned()) }
 }
 
 /// The program on this PC that opened the connection from `local` to `remote`.
