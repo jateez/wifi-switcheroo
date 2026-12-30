@@ -1696,10 +1696,8 @@ mod tests {
 
     #[test]
     fn builds_generic_transparent_plan_excluding_default_network() {
-        let mut proxy = ProxyConfig {
-            default_network: Some("Main-WiFi".into()),
-            ..ProxyConfig::default()
-        };
+        let mut proxy =
+            ProxyConfig { default_network: Some("Main-WiFi".into()), ..ProxyConfig::default() };
         proxy.routes = vec![
             Route { hosts: vec!["whatsapp".into()], ports: vec![], network: "Main-WiFi".into() },
             Route {

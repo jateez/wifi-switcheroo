@@ -103,9 +103,8 @@ pub fn apply_transparent_routing(
         state_path.display(),
     );
     let args_h = HSTRING::from(args);
-    let result = unsafe {
-        ShellExecuteW(None, w!("runas"), w!("powershell.exe"), &args_h, None, SW_HIDE)
-    };
+    let result =
+        unsafe { ShellExecuteW(None, w!("runas"), w!("powershell.exe"), &args_h, None, SW_HIDE) };
     if (result.0 as isize) > 32 {
         Ok(())
     } else {
@@ -131,9 +130,8 @@ pub fn rollback_transparent_routing() -> io::Result<()> {
         plan_path.display(),
     );
     let args_h = HSTRING::from(args);
-    let result = unsafe {
-        ShellExecuteW(None, w!("runas"), w!("powershell.exe"), &args_h, None, SW_HIDE)
-    };
+    let result =
+        unsafe { ShellExecuteW(None, w!("runas"), w!("powershell.exe"), &args_h, None, SW_HIDE) };
     if (result.0 as isize) > 32 {
         Ok(())
     } else {
