@@ -1588,12 +1588,8 @@ impl Settings {
                 } else {
                     entry.host.clone()
                 };
-                let detail = entry
-                    .reason
-                    .as_deref()
-                    .or(entry.network.as_deref())
-                    .unwrap_or("")
-                    .to_owned();
+                let detail =
+                    entry.reason.as_deref().or(entry.network.as_deref()).unwrap_or("").to_owned();
                 let who = entry
                     .hostname
                     .as_deref()
@@ -1633,11 +1629,7 @@ impl Settings {
                                 row.child(
                                     div()
                                         .text_xs()
-                                        .text_color(if entry.is_issue() {
-                                            fg
-                                        } else {
-                                            theme.muted
-                                        })
+                                        .text_color(if entry.is_issue() { fg } else { theme.muted })
                                         .truncate()
                                         .child(detail),
                                 )
