@@ -375,12 +375,15 @@ pub fn read_recent_entries(path: &Path, limit: usize) -> Vec<AuditRecord> {
     if file.read_to_string(&mut text).is_err() {
         return Vec::new();
     }
-    text.lines()
-        .skip(usize::from(start > 0))
-        .rev()
-        .filter_map(AuditRecord::from_json_line)
-        .take(limit)
-        .collect()
+    let slice = if start > 0 {
+        match text.find('\n') {
+            Some(pos) => &text[pos + 1..],
+            None => return Vec::new(),
+        }
+    } else {
+        text.as_str()
+    };
+    slice.lines().rev().filter_map(AuditRecord::from_json_line).take(limit).collect()
 }
 
 /// Returns up to `limit` most recently active devices from the persistent device registry,
