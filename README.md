@@ -1,8 +1,9 @@
 # Wi-Fi Switcheroo
 
-Wi-Fi Switcheroo is a lightweight Windows 11 tray app that automatically switches your Wi-Fi network based on the app—or browser website—you're actively using.
+Wi-Fi Switcheroo is a lightweight Windows 11 tray app for juggling multiple Wi-Fi networks effortlessly:
 
-If you juggle multiple networks (for example, an internal dev/staging Wi-Fi for database tools or internal browser dashboards, and your regular Wi-Fi for everything else), Wi-Fi Switcheroo handles the switching quietly in the background. When a paired app or matching browser tab stays in front for two seconds, it connects to that rule's saved Windows Wi-Fi profile. Apps without a rule leave your connection untouched.
+- **Single Wi-Fi adapter:** automatically switches your PC's Wi-Fi network based on the app—or browser website—you're actively using.
+- **Multiple Wi-Fi adapters (built-in + USB dongle):** keeps all Wi-Fi networks connected at the same time, routes each website/app/port over the right adapter, and shares everything over Windows Mobile Hotspot with built-in **Hotspot Client** auto-setup, **device fingerprinting**, and a **disk-capped security audit log**.
 
 ## Install
 
@@ -10,6 +11,25 @@ Download the latest release from [GitHub Releases](https://github.com/jateez/wif
 
 - **Installer (recommended):** run `wifi-switcheroo-x64-setup.exe`. It installs per-user into `%LOCALAPPDATA%\Programs\WifiSwitcheroo` (no admin rights required), adds a Start Menu shortcut so Windows Search finds **Wi-Fi Switcheroo**, registers it in Windows Installed Apps, and optionally enables startup at sign-in.
 - **Portable:** download `wifi-switcheroo.exe` and run it directly. You can also run `wifi-switcheroo.exe --install` (or toggle **Start with Windows** in Settings) to copy it to `%LOCALAPPDATA%\Programs\WifiSwitcheroo` and create the Start Menu shortcut automatically. `wifi-switcheroo.exe --uninstall` removes those entries cleanly.
+
+## Quick Start: Sharing Two Wi-Fi Networks Over a Hotspot
+
+Need the full walkthrough? See [docs/HOTSPOT_TUTORIAL.md](docs/HOTSPOT_TUTORIAL.md).
+
+### On the Host Laptop (the PC with the USB Wi-Fi stick)
+1. Open **Wi-Fi Switcheroo → Multi-Wi-Fi Proxy** and turn **Routing proxy** **ON**.
+2. Under **Wi-Fi adapters**, pick your **main internet Wi-Fi** on `Wi-Fi` and your **internal / dev Wi-Fi** on `Wi-Fi 2`.
+3. Set **Default network** to your main internet Wi-Fi, then add your internal/dev sites or IP ranges under **Routes** (or click **Paste TOML** to import a preset).
+4. Turn **Share with other devices** **ON**, turn Windows **Mobile hotspot** **ON**, and click **Allow in Windows Firewall** if prompted.
+
+### On a Connecting Windows Laptop (No Config Files Needed)
+1. Join the Host Laptop's hotspot Wi-Fi.
+2. Open **Wi-Fi Switcheroo → Hotspot Client**, turn **Auto-configure Windows proxy on hotspot** **ON**, and click **`Pair "<Hotspot Name>"`**.
+3. *(Optional)* Turn **Also manage CLI environment variables** **ON** for terminal tools in Windows & WSL2 (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, and `WSLENV` are managed automatically and cleaned up on disconnect).
+
+### On an iPhone, Android, or Mac (No App Needed)
+1. Join the Host Laptop's hotspot Wi-Fi and scan the QR code in the Host's Settings (or visit `http://192.168.137.1:8899`).
+2. In that hotspot Wi-Fi's proxy settings (saved per-SSID), set **Manual proxy** to `192.168.137.1` port `8899`.
 
 ## How It Works
 
@@ -47,7 +67,7 @@ With two or more Wi-Fi adapters (built-in plus any number of USB Wi-Fi dongles �
 - **Port forwards:** click **+ Add port** and enter a server such as `db.dev.example.com:5432` (automatically shared with hotspot devices when **Share with other devices** is on).
 - **Share with other devices & QR code:** allows phones and laptops (iOS, Android, macOS, Windows) on this PC's Mobile hotspot to use the proxy, pinned ports, and forwards, checks Mobile hotspot (`192.168.137.1`) and Windows Defender Firewall (`Private` & `Public`) readiness with a 1-click **Allow in Windows Firewall** button, displays a scannable QR code in Settings, and serves a built-in offline **Device setup page** at `http://192.168.137.1:8899` (plus `/proxy.pac` and `/wpad.dat`).
 - **Location profiles & 1-click SSID remap:** save named proxy profiles (e.g., *Office A*, *Home + 5G*) and switch or remap disconnected SSIDs across all routes, pinned ports, and forwards in one click when moving to a different area.
-- **Hotspot Client (Consumer tab):** on another Windows PC connecting to your hotspot, open the **Hotspot Client** tab, pair your hotspot SSID(s), and Wi-Fi Switcheroo automatically enables Windows proxy (and optional CLI `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` env vars) *only* while joined to that hotspot — cleanly restoring direct internet the instant you disconnect or quit.
+- **Hotspot Client (Consumer tab):** on another Windows PC connecting to your hotspot, open the **Hotspot Client** tab, pair your hotspot SSID(s) in 1 click (no TOML editing needed), and Wi-Fi Switcheroo automatically enables Windows proxy (and optional CLI `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` + `WSLENV` forwarding for Windows terminals and WSL2) *only* while joined to that hotspot — cleanly restoring direct internet the instant you disconnect or quit.
 - **Transparent Hotspot Routing (optional L3 + Split-DNS):** apply volatile Windows `ActiveStore` IPv4 static routes, secondary-adapter forwarding, and tagged NRPT Split-DNS rules directly from your configured `[[proxy.route]]` entries (1-click UAC apply + 1-click full rollback) so unproxied apps (database tools, WSL2, mobile apps) route across Wi-Fi adapters automatically without proxy configuration.
 - **Security, audit log & device tracking:** enable a strictly size-capped JSONL access audit log (`2`–`20 MB` total across active + 1 rotated `.1` backup, stored at `%APPDATA%\wifi-switcheroo\proxy-audit.jsonl`) with separately persisted connected-device fingerprints (`proxy-audit-devices.jsonl`, so **Clear log** cleans history without wiping tracked devices unless you click **Clear devices**) and `blocked_hosts` enforcement (`HTTP 403` / SOCKS5 deny).
 - **Step-by-step guide:** see [docs/HOTSPOT_TUTORIAL.md](docs/HOTSPOT_TUTORIAL.md) for a full Host + Client + Transparent Routing + Security Audit walkthrough.
@@ -120,7 +140,7 @@ On the other device, either open `http://192.168.137.1:8899` in a browser for th
 - **Windows Location permission:** Windows requires Location access to expose Wi-Fi SSID details to desktop apps. If Location access is off, Wi-Fi Switcheroo shows a banner and notification with a direct link to the Windows Location settings page.
 - **Zero-idle overhead:** the background tray agent uses plain Win32 hooks and sleeps inside `GetMessageW` when idle; the GPUI settings window runs as a separate process that exits completely when closed.
 
-Settings live in `%APPDATA%\wifi-switcheroo\config.toml`, and recently focused apps for picker suggestions are stored in `%APPDATA%\wifi-switcheroo\recent_apps.toml`.
+Settings live in `%APPDATA%\wifi-switcheroo\config.toml`, recently focused apps are stored in `%APPDATA%\wifi-switcheroo\recent_apps.toml`, and optional size-capped audit logs / tracked device fingerprints live in `proxy-audit.jsonl` and `proxy-audit-devices.jsonl`.
 
 ## Building from Source
 
