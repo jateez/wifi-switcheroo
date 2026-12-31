@@ -958,8 +958,16 @@ impl Settings {
         let app = path.to_string_lossy().into_owned();
         let browser = is_browser_path(&app);
         let already_has_generic = self.config.has_generic_rule(&app);
-        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
-            self.problem = Some("Choose a program file that ends in .exe.".into());
+        let expected_ext = if cfg!(target_os = "macos") { "app" } else { "exe" };
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(expected_ext)) {
+            self.problem = Some(
+                if cfg!(target_os = "macos") {
+                    "Choose an application bundle that ends in .app."
+                } else {
+                    "Choose a program file that ends in .exe."
+                }
+                .into(),
+            );
         } else if !browser && already_has_generic {
             self.problem = Some(format!("{} already has a rule.", apps::app_name(path)).into());
         } else if let Some(network) = self.connected.clone().or(self.networks.first().cloned()) {
@@ -975,7 +983,14 @@ impl Settings {
             }
             return;
         } else {
-            self.problem = Some("Connect to a Wi-Fi network first, so Windows saves it.".into());
+            self.problem = Some(
+                if cfg!(target_os = "macos") {
+                    "Connect to a Wi-Fi network first, so macOS saves it."
+                } else {
+                    "Connect to a Wi-Fi network first, so Windows saves it."
+                }
+                .into(),
+            );
         }
         cx.notify();
     }
@@ -985,7 +1000,7 @@ impl Settings {
         cx.notify();
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
-            directories: false,
+            directories: cfg!(target_os = "macos"),
             multiple: false,
             prompt: None,
         });
@@ -1186,7 +1201,13 @@ impl Settings {
                     .when(self.apps_loaded && total == 0, |list| {
                         list.child(div().px_2().py_4().text_xs().text_color(theme.muted).child(
                             if query_empty {
-                                "No apps found. Use Browse below to pick any .exe."
+                                if cfg!(target_os = "macos") {
+                                    "No apps found. Use Browse below to pick any .app."
+                                } else {
+                                    "No apps found. Use Browse below to pick any .exe."
+                                }
+                            } else if cfg!(target_os = "macos") {
+                                "No matching apps. Try another name or Browse for a .app."
                             } else {
                                 "No matching apps. Try another name or Browse for a .exe."
                             },
@@ -1207,7 +1228,11 @@ impl Settings {
                 menu_item("browse", theme)
                     .justify_between()
                     .font_weight(FontWeight::MEDIUM)
-                    .child("Browse for any .exe...")
+                    .child(if cfg!(target_os = "macos") {
+                        "Browse for any .app..."
+                    } else {
+                        "Browse for any .exe..."
+                    })
                     .when(total > 0, |item| {
                         item.child(
                             div().text_xs().text_color(theme.muted).child(format!("{total} apps")),
@@ -1306,7 +1331,11 @@ impl Settings {
                                 .text_xs()
                                 .text_color(theme.muted)
                                 .child(if self.apps_loaded {
-                                    "No browsers detected yet. Use Browse below to pick chrome.exe, msedge.exe, firefox.exe, etc."
+                                    if cfg!(target_os = "macos") {
+                                        "No browsers detected yet. Use Browse below to pick Safari.app, Google Chrome.app, Arc.app, etc."
+                                    } else {
+                                        "No browsers detected yet. Use Browse below to pick chrome.exe, msedge.exe, firefox.exe, etc."
+                                    }
                                 } else {
                                     "Scanning installed browsers..."
                                 }),
@@ -1318,7 +1347,11 @@ impl Settings {
             .child(
                 menu_item("browse-browser", theme)
                     .font_weight(FontWeight::MEDIUM)
-                    .child("Browse for browser .exe...")
+                    .child(if cfg!(target_os = "macos") {
+                        "Browse for browser .app..."
+                    } else {
+                        "Browse for browser .exe..."
+                    })
                     .on_click(cx.listener(|this, _, window, cx| this.browse(true, window, cx))),
             )
     }
@@ -2317,14 +2350,26 @@ impl Settings {
                 .child(
                     row(theme, false)
                         .child(setting(
-                            "Start with Windows",
-                            "Launch quietly in the system tray at sign-in.",
+                            if cfg!(target_os = "macos") {
+                                "Start at login"
+                            } else {
+                                "Start with Windows"
+                            },
+                            if cfg!(target_os = "macos") {
+                                "Launch quietly in the menu bar when you sign in."
+                            } else {
+                                "Launch quietly in the system tray at sign-in."
+                            },
                             theme,
                         ))
                         .child(
                             switch(
                                 "autostart",
-                                "Start with Windows",
+                                if cfg!(target_os = "macos") {
+                                    "Start at login"
+                                } else {
+                                    "Start with Windows"
+                                },
                                 self.starts_with_system,
                                 theme,
                             )

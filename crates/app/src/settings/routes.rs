@@ -50,7 +50,8 @@ pub(super) struct Edit {
     error: Option<SharedString>,
 }
 
-const WINDOWS_CHOOSES: &str = "Windows decides";
+const WINDOWS_CHOOSES: &str =
+    if cfg!(target_os = "macos") { "macOS decides" } else { "Windows decides" };
 
 impl Settings {
     fn start_edit(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
@@ -2329,7 +2330,11 @@ impl Settings {
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child("Windows Mobile hotspot (192.168.137.1)"),
+                                    .child(if cfg!(target_os = "macos") {
+                                        "macOS Internet Sharing (bridge100)"
+                                    } else {
+                                        "Windows Mobile hotspot (192.168.137.1)"
+                                    }),
                             )
                             .child(if self.hotspot_active {
                                 badge("Active", theme.success_bg, theme.success, theme.success)
@@ -2340,7 +2345,11 @@ impl Settings {
                     .when(!self.hotspot_active, |row| {
                         row.child(
                             button("open-hotspot-ready", theme)
-                                .child("Turn on Mobile hotspot")
+                                .child(if cfg!(target_os = "macos") {
+                                    "Open Internet Sharing"
+                                } else {
+                                    "Turn on Mobile hotspot"
+                                })
                                 .on_click(|_, _, _| system::open_hotspot_settings()),
                         )
                     }),
@@ -2360,7 +2369,11 @@ impl Settings {
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child("Windows Firewall (Private & Public)"),
+                                    .child(if cfg!(target_os = "macos") {
+                                        "macOS Application Firewall"
+                                    } else {
+                                        "Windows Firewall (Private & Public)"
+                                    }),
                             )
                             .child(match self.firewall_state {
                                 system::FirewallState::Allowed => {
@@ -2401,7 +2414,11 @@ impl Settings {
                     .when(self.firewall_state == system::FirewallState::Missing, |row| {
                         row.child(
                             highlighted_button("allow-firewall", theme)
-                                .child("Allow in Windows Firewall")
+                                .child(if cfg!(target_os = "macos") {
+                                    "Allow in macOS Firewall"
+                                } else {
+                                    "Allow in Windows Firewall"
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.allow_firewall(cx);
                                 })),
@@ -2410,7 +2427,11 @@ impl Settings {
             )
             .when(self.firewall_state == system::FirewallState::Missing, |panel| {
                 panel.child(caption_text(
-                    "Windows marks Mobile hotspot as a Public network. Allow Wi-Fi Switcheroo so phones and laptops can reach the proxy and setup page.",
+                    if cfg!(target_os = "macos") {
+                        "Allow Wi-Fi Switcheroo in macOS Firewall so phones and laptops on your hotspot can reach the proxy and setup page."
+                    } else {
+                        "Windows marks Mobile hotspot as a Public network. Allow Wi-Fi Switcheroo so phones and laptops can reach the proxy and setup page."
+                    },
                     theme,
                 ))
             });
@@ -2490,8 +2511,12 @@ impl Settings {
             )
             .child(self.copy_row(
                 "copy-local",
-                "This PC (PAC script)",
-                "Paste as the setup script in Windows Proxy settings.",
+                "This device (PAC script)",
+                if cfg!(target_os = "macos") {
+                    "Paste as the Automatic Proxy Configuration URL in macOS Network settings."
+                } else {
+                    "Paste as the setup script in Windows Proxy settings."
+                },
                 format!("http://127.0.0.1:{port}/proxy.pac"),
                 theme,
                 cx,
@@ -2507,7 +2532,11 @@ impl Settings {
             .child(
                 div().flex().flex_wrap().gap_2().px_4().pb_3().child(
                     button("open-proxy", theme)
-                        .child("Open Windows proxy settings")
+                        .child(if cfg!(target_os = "macos") {
+                            "Open macOS proxy settings"
+                        } else {
+                            "Open Windows proxy settings"
+                        })
                         .on_click(|_, _, _| system::open_proxy_settings()),
                 ),
             )
@@ -2565,11 +2594,15 @@ impl Settings {
                 .child(
                     div().flex().flex_wrap().gap_2().px_4().pb_3().child(
                         button("open-hotspot", theme)
-                            .child("Open Mobile hotspot settings")
+                            .child(if cfg!(target_os = "macos") {
+                                "Open Internet Sharing settings"
+                            } else {
+                                "Open Mobile hotspot settings"
+                            })
                             .on_click(|_, _, _| system::open_hotspot_settings()),
                     ),
                 )
-                .child(self.transparent_routing_row(theme, cx))
+                .when(cfg!(windows), |card| card.child(self.transparent_routing_row(theme, cx)))
             });
 
         section

@@ -1,16 +1,22 @@
 # Wi-Fi Switcheroo
 
-A small Windows 11 tray app for working with more than one Wi-Fi network.
+A small Windows 11 & macOS tray/menu bar app for working with more than one Wi-Fi network.
 
-- **One Wi-Fi adapter:** switches your PC to the right saved Wi-Fi based on which app or browser tab is in front.
-- **Two or more Wi-Fi adapters (built-in + USB dongle):** keeps every network connected at once, routes each site or port over the right adapter, and shares everything over Windows Mobile Hotspot.
+- **One Wi-Fi adapter:** switches your computer to the right saved Wi-Fi based on which app or browser tab is in front.
+- **Two or more Wi-Fi adapters (built-in + USB dongle):** keeps every network connected at once, routes each site or port over the right adapter, and shares everything over Mobile Hotspot / Internet Sharing.
 
 ## Install
 
 Grab the latest release from [GitHub Releases](https://github.com/jateez/wifi-switcheroo/releases):
 
+**Windows:**
 - **Installer (recommended):** run `wifi-switcheroo-x64-setup.exe`. Installs per-user under `%LOCALAPPDATA%\Programs\WifiSwitcheroo` (no admin rights needed), adds a Start Menu shortcut, and optionally starts at sign-in.
 - **Portable:** run `wifi-switcheroo.exe` directly. Pass `--install` to copy it into `%LOCALAPPDATA%\Programs\WifiSwitcheroo` and create the Start Menu shortcut, or `--uninstall` to remove those entries.
+
+**macOS (Apple Silicon & Intel Universal, macOS 13+):**
+- Open `wifi-switcheroo-macos-universal.dmg` (or unzip `wifi-switcheroo-macos-universal.zip`) and drag **Wi-Fi Switcheroo.app** into **Applications**.
+- Because the app is unsigned (ad-hoc signed), macOS Gatekeeper will warn on the first launch: **Right-click → Open** (or run `xattr -cr "/Applications/Wi-Fi Switcheroo.app"` once in Terminal).
+- Click the Wi-Fi icon in the top menu bar → **Settings...** to open the window. If macOS hides Wi-Fi names, allow Location Services for Wi-Fi Switcheroo in System Settings.
 
 ## Quick Start: Dual-Wi-Fi Hotspot
 
@@ -22,12 +28,12 @@ For a full walkthrough, see [docs/HOTSPOT_TUTORIAL.md](docs/HOTSPOT_TUTORIAL.md)
 3. Set **Default network** to your main internet Wi-Fi. Under **Routes**, add the domains or IP ranges that belong on the dev Wi-Fi (or click **Paste TOML** if you already have a snippet).
 4. Turn **Share with other devices** on, switch Windows **Mobile hotspot** on, and click **Allow in Windows Firewall** if it shows as missing.
 
-**Connecting Windows laptop (no config files to edit):**
+**Connecting Windows or macOS laptop (no config files to edit):**
 1. Join the host PC's hotspot Wi-Fi.
 2. Open **Wi-Fi Switcheroo → Hotspot Client**, flip it on, and click **Pair "<hotspot name>"**.
-3. If you use terminal tools in Windows or WSL2, turn **Also manage CLI environment variables** on and open a new terminal. Leaving the hotspot restores direct internet on its own.
+3. If you use terminal tools, turn **Also manage CLI environment variables** on and open a new terminal. Leaving the hotspot restores direct internet on its own.
 
-**Phone, tablet, or Mac (no app needed):**
+**Phone or tablet (no app needed):**
 1. Join the hotspot Wi-Fi and scan the QR code in the host's Settings (or open `http://192.168.137.1:8899`).
 2. In that Wi-Fi network's proxy settings, set Manual proxy to `192.168.137.1` port `8899`. Since phones and macOS store proxies per SSID, your other Wi-Fi networks stay untouched.
 
@@ -98,7 +104,7 @@ Routing details:
 - **No stored passwords:** only uses Wi-Fi profiles already saved in Windows.
 - **Location permission:** Windows hides Wi-Fi SSID names unless Location access is enabled for desktop apps. If it's off, Wi-Fi Switcheroo shows a link straight to Windows Location settings.
 - **Light on resources:** the tray agent uses native Win32 hooks and sleeps when idle; the GPUI settings window runs in its own process and exits completely when closed.
-- **Data files (`%APPDATA%\wifi-switcheroo\`):** `config.toml`, `recent_apps.toml`, and (when audit logging is on) `proxy-audit.jsonl` + `proxy-audit-devices.jsonl`.
+- **Data files:** `%APPDATA%\wifi-switcheroo\` on Windows, `~/Library/Application Support/wifi-switcheroo/` on macOS (`config.toml`, `recent_apps.toml`, and when audit logging is on, `proxy-audit.jsonl` + `proxy-audit-devices.jsonl`).
 
 ## Building from Source
 
