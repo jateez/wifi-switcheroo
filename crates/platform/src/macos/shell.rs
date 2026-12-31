@@ -221,11 +221,11 @@ define_class!(
 
             self.drain_events();
 
-            if *queue().quitting.lock().unwrap_or_else(PoisonError::into_inner) {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    let app = NSApplication::sharedApplication(mtm);
-                    app.terminate(None);
-                }
+            if *queue().quitting.lock().unwrap_or_else(PoisonError::into_inner)
+                && let Some(mtm) = MainThreadMarker::new()
+            {
+                let app = NSApplication::sharedApplication(mtm);
+                app.terminate(None);
             }
         }
     }
@@ -364,7 +364,9 @@ fn claim_lock(name: &str) -> bool {
         return true;
     }
     let path = dir.join(name);
-    let Ok(file) = OpenOptions::new().create(true).read(true).write(true).open(path) else {
+    let Ok(file) =
+        OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)
+    else {
         return true;
     };
     let ok = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 };

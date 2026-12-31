@@ -246,10 +246,10 @@ pub(super) fn hardware_port_names() -> HashMap<String, String> {
         let trimmed = line.trim();
         if let Some(port) = trimmed.strip_prefix("Hardware Port:") {
             current_port = Some(port.trim().to_owned());
-        } else if let Some(dev) = trimmed.strip_prefix("Device:") {
-            if let Some(port) = current_port.take() {
-                map.insert(dev.trim().to_owned(), port);
-            }
+        } else if let Some(dev) = trimmed.strip_prefix("Device:")
+            && let Some(port) = current_port.take()
+        {
+            map.insert(dev.trim().to_owned(), port);
         }
     }
     map
