@@ -240,6 +240,20 @@ pub fn is_browser_path(path: &str) -> bool {
             | "waterfox.exe"
             | "thorium.exe"
             | "floorp.exe"
+            | "google chrome.app"
+            | "safari.app"
+            | "microsoft edge.app"
+            | "brave browser.app"
+            | "firefox.app"
+            | "opera.app"
+            | "vivaldi.app"
+            | "arc.app"
+            | "chromium.app"
+            | "zen.app"
+            | "zen browser.app"
+            | "waterfox.app"
+            | "thorium.app"
+            | "floorp.app"
     )
 }
 

@@ -128,7 +128,7 @@ pub fn load_font(cx: &App) -> SharedString {
         Ok(()) => "Inter".into(),
         Err(error) => {
             eprintln!("could not load the Inter font: {error}");
-            "Segoe UI".into()
+            if cfg!(target_os = "macos") { ".AppleSystemUIFont".into() } else { "Segoe UI".into() }
         }
     }
 }

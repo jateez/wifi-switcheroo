@@ -184,7 +184,8 @@ impl Agent {
         if self.own_exe.as_ref() == Some(path) || self.last_recorded.as_ref() == Some(path) {
             return;
         }
-        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+        let valid_ext = if cfg!(target_os = "macos") { "app" } else { "exe" };
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(valid_ext)) {
             return;
         }
         self.last_recorded = Some(path.clone());
@@ -242,9 +243,15 @@ impl Agent {
                     format!("Could not connect to {network} — staying on current Wi-Fi.")
                 }
                 Reason::Error(WifiError::LocationDenied) => {
-                    "Windows only shows Wi-Fi details to apps with location access. \
-                     Click here to allow it."
-                        .to_owned()
+                    if cfg!(target_os = "macos") {
+                        "macOS hides Wi-Fi names until Location Services is allowed for \
+                         Wi-Fi Switcheroo."
+                            .to_owned()
+                    } else {
+                        "Windows only shows Wi-Fi details to apps with location access. \
+                         Click here to allow it."
+                            .to_owned()
+                    }
                 }
                 Reason::Error(error) => format!("Could not switch to {network}: {error}."),
             };
@@ -351,7 +358,11 @@ impl Handler for Agent {
             MenuItem::Separator,
             command(CMD_PAUSE, "Pause switching", self.engine.is_paused()),
             command(CMD_PERIODIC, "Check periodically", self.engine.config().periodic_check),
-            command(CMD_AUTOSTART, "Start with Windows", system::starts_with_system()),
+            command(
+                CMD_AUTOSTART,
+                if cfg!(target_os = "macos") { "Start at login" } else { "Start with Windows" },
+                system::starts_with_system(),
+            ),
             MenuItem::Separator,
             command(CMD_SETTINGS, "Settings...", false),
             command(CMD_QUIT, "Quit", false),

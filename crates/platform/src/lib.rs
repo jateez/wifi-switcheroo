@@ -10,6 +10,11 @@ mod windows;
 #[cfg(windows)]
 pub use crate::windows::{apps, foreground, icons, net, shell, system, wifi};
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use crate::macos::{apps, foreground, icons, net, shell, system, wifi};
+
 /// The Wi-Fi network the device is connected to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Connection {
@@ -32,7 +37,16 @@ impl fmt::Display for WifiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::LocationDenied => {
-                f.write_str("Windows is blocking Wi-Fi details: location access is off")
+                #[cfg(target_os = "macos")]
+                {
+                    f.write_str(
+                        "macOS is hiding Wi-Fi names: allow Location Services for Wi-Fi Switcheroo",
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    f.write_str("Windows is blocking Wi-Fi details: location access is off")
+                }
             }
             Self::NoAdapter => f.write_str("no Wi-Fi adapter found"),
             Self::Os(code) => write!(f, "Wi-Fi error {code}"),

@@ -127,14 +127,13 @@ impl Settings {
                 .max_h(px(260.))
                 .overflow_y_scroll()
                 .when(empty, |list| {
-                    list.child(
-                        div()
-                            .px_2()
-                            .py_2()
-                            .text_xs()
-                            .text_color(theme.muted)
-                            .child("Join the hotspot Wi-Fi once in Windows so it appears here."),
-                    )
+                    list.child(div().px_2().py_2().text_xs().text_color(theme.muted).child(
+                        if cfg!(target_os = "macos") {
+                            "Join the hotspot Wi-Fi once in macOS so it appears here."
+                        } else {
+                            "Join the hotspot Wi-Fi once in Windows so it appears here."
+                        },
+                    ))
                 })
                 .children(items),
         )
@@ -322,8 +321,12 @@ impl Settings {
                 .justify_between()
                 .gap_3()
                 .child(heading(
-                    "Hotspot client (this PC as consumer)",
-                    "Turn Windows proxy on automatically only while connected to a paired hotspot Wi-Fi, and restore direct internet everywhere else.",
+                    "Hotspot client (this device as consumer)",
+                    if cfg!(target_os = "macos") {
+                        "Turn macOS Wi-Fi proxy on automatically only while connected to a paired hotspot Wi-Fi, and restore direct internet everywhere else."
+                    } else {
+                        "Turn Windows proxy on automatically only while connected to a paired hotspot Wi-Fi, and restore direct internet everywhere else."
+                    },
                     theme,
                 ))
                 .child(
@@ -417,8 +420,12 @@ impl Settings {
             .child(
                 row(theme, true)
                     .child(setting(
-                        "Auto-configure Windows proxy on hotspot",
-                        "Manual mode works for browsers, desktop apps, and Store apps. Leaving the hotspot automatically restores direct access.",
+                        if cfg!(target_os = "macos") {
+                            "Auto-configure macOS proxy on hotspot"
+                        } else {
+                            "Auto-configure Windows proxy on hotspot"
+                        },
+                        "Manual mode works for browsers and desktop apps. Leaving the hotspot automatically restores direct access.",
                         theme,
                     ))
                     .child(switch("client-enabled", "Hotspot client", client.enabled, theme)
